@@ -205,7 +205,10 @@ def test_the_wrong_calendar_inflates_sharpe_by_a_fifth():
     ],
 )
 def test_analytics_reads_the_annualization_from_the_json(payload, expected):
-    from api.services.analytics import periods_per_year_of
+    # `api` wird nicht exportiert; dieser Test reist mit `tests/quantrace/` nach Neptun.
+    periods_per_year_of = pytest.importorskip(
+        "api.services.analytics", reason="privates Modul — im öffentlichen Export (Neptun) nicht enthalten"
+    ).periods_per_year_of
 
     assert periods_per_year_of(payload) == expected
 

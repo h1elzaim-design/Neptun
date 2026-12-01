@@ -29,6 +29,10 @@ dependencies = [
     "rich>=13.7",
     "typer>=0.12",
     "exchange_calendars>=4.5",
+    # Reads note frontmatter (`quantrace/paper/registry.py`, `quantrace/graph/vault.py`).
+    # Without it the registry swallows the ImportError and reports an empty
+    # portfolio instead of failing.
+    "python-frontmatter>=1.1",
 ]
 
 [project.optional-dependencies]

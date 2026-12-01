@@ -416,7 +416,9 @@ class TestDieNoteZeigtDieHerkunft:
     """
 
     def _note(self, **payload):
-        from agents.knowledge_agent.renderer import _body_walkforward
+        _body_walkforward = pytest.importorskip(
+            "agents.knowledge_agent.renderer", reason="privates Modul — im öffentlichen Export (Neptun) nicht enthalten"
+        )._body_walkforward
 
         grund = {"is_sharpe_mean": 1.0, "oos_sharpe_mean": 0.5, "degradation": 0.5}
         return _body_walkforward({**grund, **payload}, [], "wf_test", "2020..2024")

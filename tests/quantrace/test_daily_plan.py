@@ -151,6 +151,11 @@ def test_daily_plan_job_has_no_submit_path():
     import ast
 
     repo = Path(__file__).resolve().parents[2]
+    # Im öffentlichen Export gibt es kein `worker/`. Übersprungen wird nur,
+    # wenn das ganze Verzeichnis fehlt — fehlt hier im privaten Repo allein
+    # die Datei, scheitert der Test weiter, statt die Prüfung still zu verlieren.
+    if not (repo / "worker").is_dir():
+        pytest.skip("worker/ ist nicht Teil des öffentlichen Exports (Neptun)")
     for rel in ("quantrace/paper/daily_plan.py", "worker/daily_plan_job.py"):
         tree = ast.parse((repo / rel).read_text(encoding="utf-8"))
         for node in ast.walk(tree):
@@ -176,7 +181,7 @@ def test_daily_plan_job_has_no_submit_path():
 def test_latest_prices_picks_last_close_per_symbol(monkeypatch):
     import pandas as pd
 
-    from worker import daily_plan_job
+    daily_plan_job = pytest.importorskip("worker.daily_plan_job", reason="privates Modul — im öffentlichen Export (Neptun) nicht enthalten")
 
     df = pd.DataFrame(
         {

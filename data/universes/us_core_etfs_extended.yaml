@@ -4,6 +4,11 @@ name: us_core_etfs_extended
 description: "Extended US-ETF list with communication, international, and mid-term bond ETFs. Test universe."
 timeframe: 1d
 provider: openbb_yfinance
+# Trading calendar: sets the annualization (us_equity = 252 sessions). Every
+# universe must name one — mixing calendars would silently skew every Sharpe.
+calendar: us_equity
+# Asset class, stated explicitly rather than guessed from the name.
+asset_class: etf
 # Inherits the survivorship characteristics of us_core_etfs plus a handful of
 # international and mid-term-bond ETFs that are also currently listed.
 delisted_included: true
