@@ -473,6 +473,11 @@ def _read_text(path: str) -> str:
     return Path(path).read_text()
 
 
+def read_text(path: str) -> str:
+    """Read a UTF-8 text file from local storage or the data lake."""
+    return _read_text(path)
+
+
 def _write_text(path: str, text: str) -> None:
     if path.startswith("s3://"):
         import fsspec
