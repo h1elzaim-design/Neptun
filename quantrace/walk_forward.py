@@ -14,7 +14,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from quantrace.backtest_runner import run_backtest
+from quantrace.backtest_runner import _resolve_annualization, run_backtest
 from quantrace.evaluation import split_walk_forward
 from quantrace.models import (
     BacktestConfig,
@@ -41,24 +41,23 @@ def _slice_market_data(md: MarketData, start: pd.Timestamp, end: pd.Timestamp) -
     if sliced_frame.empty:
         raise ValueError(f"Slice {start.date()}..{end.date()} ist leer.")
 
-    # Update properties based on the actual slice
-    actual_start = sliced_frame.index[0].date()
-    actual_end = sliced_frame.index[-1].date()
-
+    # Ein Fold schneidet die Zeit. Kosten, Kalender und Datenbefunde bleiben
+    # die des Universums. Die Maske wird zusammen mit den Kursen geschnitten.
     return MarketData(
         universe=md.universe,
         symbols=md.symbols,
         timeframe=md.timeframe,
         provider=md.provider,
-        start=actual_start,
-        end=actual_end,
+        start=sliced_frame.index[0].date(),
+        end=sliced_frame.index[-1].date(),
         adjusted=md.adjusted,
-        # Ein Fold schneidet die Zeit, nicht das Universum: welche Symbole im
-        # Lake fehlten, gilt für jeden Fold gleich (#307). Das Fenster dagegen
-        # ist hier per Konstruktion vollständig — `start`/`end` sind die
-        # Grenzen des Schnitts selbst.
+        calendar=md.calendar,
+        cost_class=md.cost_class,
         missing_symbols=list(md.missing_symbols),
+        unusable_symbols=dict(md.unusable_symbols),
+        delisting_returns=dict(md.delisting_returns),
         frame=sliced_frame,
+        tradable=md.tradable.loc[start:end] if md.tradable is not None else None,
     )
 
 
@@ -234,6 +233,7 @@ def walk_forward(
         WalkForwardResult mit aggregierten In-Sample- und Out-of-Sample-Metriken.
     """
     config = config or BacktestConfig()
+    annualization = _resolve_annualization(config, data)
     if embargo is None:
         embargo_bars, embargo_quelle = _infer_embargo(spec)
     else:
@@ -426,9 +426,9 @@ def walk_forward(
         stitched = np.concatenate(stitched_oos_returns)
         if stitched.size >= 8:
             try:
-                boot = bootstrap_sharpe_ci(stitched)
+                boot = bootstrap_sharpe_ci(stitched, periods_per_year=annualization)
                 oos_inference = {
-                    "sharpe_annual": annualised_sharpe(stitched),
+                    "sharpe_annual": annualised_sharpe(stitched, periods_per_year=annualization),
                     "ci_low": boot.ci_low,
                     "ci_high": boot.ci_high,
                     "confidence": boot.confidence,
@@ -450,7 +450,7 @@ def walk_forward(
 
     return WalkForwardResult(
         strategy_id=spec.strategy_id,
-        periods_per_year=float(data.periods_per_year),
+        periods_per_year=annualization,
         n_folds=len(folds),  # tatsächlich evaluierte Folds (degenerierte übersprungen)
         # Was der Splitter überhaupt liefern kann — der erste Fold hat per
         # Konstruktion kein Train davor. `n_folds` roh zu speichern hiesse,

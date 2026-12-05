@@ -5,7 +5,7 @@ from __future__ import annotations
 import pandas as pd
 import pytest
 
-from quantrace.models import StrategySpec, Timeframe
+from quantrace.models import BacktestConfig, StrategySpec, Timeframe
 from quantrace.walk_forward import WalkForwardResult, _slice_market_data, walk_forward
 
 
@@ -29,6 +29,60 @@ def test_slice_market_data_empty(synthetic_md):
 
     with pytest.raises(ValueError, match="ist leer"):
         _slice_market_data(synthetic_md, start, end)
+
+
+def test_fold_behaelt_die_regeln_des_universums(synthetic_md):
+    """Der Zeitfilter darf weder die Kosten noch die Behandlung von Ausstiegen ändern."""
+    data = synthetic_md
+    start, end = data.frame.index[[5, 14]]
+    tradable = pd.DataFrame(True, index=data.frame.index, columns=data.symbols)
+    tradable.loc[data.frame.index[10]:, data.symbols[0]] = False
+    data = data.model_copy(update={
+        "calendar": "crypto_24_7",
+        "cost_class": "us_equity_smallcap",
+        "missing_symbols": ["MISSING"],
+        "unusable_symbols": {"BROKEN": "keine verwertbare Reihe"},
+        "delisting_returns": {data.symbols[1]: 0.0},
+        "tradable": tradable,
+    })
+
+    fold = _slice_market_data(data, start, end)
+
+    assert fold.periods_per_year == 365.0
+    assert fold.cost_class == "us_equity_smallcap"
+    assert fold.coverage.missing_symbols == ["MISSING"]
+    assert fold.coverage.unusable_symbols == {"BROKEN": "keine verwertbare Reihe"}
+    assert fold.delisting_returns == {data.symbols[1]: 0.0}
+    pd.testing.assert_frame_equal(fold.tradable, tradable.loc[start:end])
+    assert fold.tradable.index.equals(fold.frame.index)
+    assert fold.content_hash != data.content_hash
+
+
+def test_walk_forward_annualisiert_folds_und_gesamtpfad_gleich(synthetic_md):
+    """Kalender und expliziter Override wirken auch auf gestitchte Sharpe und KI."""
+    spec = StrategySpec(
+        strategy_id="wf_annualisierung",
+        name="Walk-Forward Annualisierung",
+        class_path="strategies.templates.sma_crossover:SmaCrossover",
+        strategy_class="trend_following",
+        universe="synthetic",
+        timeframe=Timeframe.DAILY,
+        params={"fast": 10, "slow": 50},
+        param_space={"fast": [10], "slow": [50]},
+    )
+    data = synthetic_md.model_copy(update={"calendar": "crypto_24_7"})
+    kwargs = {"n_folds": 3, "train_ratio": 0.5, "embargo": 0, "max_workers": 1}
+    crypto = walk_forward(spec, data, **kwargs)
+    override = walk_forward(spec, data, config=BacktestConfig(annualization=252), **kwargs)
+
+    assert crypto.periods_per_year == 365.0
+    assert override.periods_per_year == 252.0
+    faktor = (365.0 / 252.0) ** 0.5
+    assert override.oos_sharpe_mean != pytest.approx(0)
+    assert crypto.oos_sharpe_mean == pytest.approx(override.oos_sharpe_mean * faktor)
+    assert crypto.oos_inference is not None and override.oos_inference is not None
+    for feld in ("sharpe_annual", "ci_low", "ci_high"):
+        assert crypto.oos_inference[feld] == pytest.approx(override.oos_inference[feld] * faktor)
 
 
 def test_walk_forward_basic(synthetic_md):
