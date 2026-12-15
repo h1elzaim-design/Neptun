@@ -9,7 +9,7 @@ name = "quantrace"
 version = "0.1.0"
 description = "Neptun: an open-source framework for quant trading research — OpenBB data, vectorbt backtests, a six-dimensional evaluation score, and walk-forward validation."
 readme = "README.md"
-requires-python = ">=3.10,<3.13"
+requires-python = ">=3.11,<3.13"
 license = { text = "MIT" }
 authors = [{ name = "Neptun contributors" }]
 keywords = ["trading", "quant", "backtesting", "openbb", "vectorbt", "research"]

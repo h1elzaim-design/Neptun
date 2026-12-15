@@ -49,7 +49,7 @@ pytest -q          # should pass offline
 
 ## Style
 
-- Python ≥ 3.10, type hints on public functions.
+- Python ≥ 3.11, type hints on public functions.
 - `ruff` is the linter and formatter (config in `pyproject.toml`).
 - Match the surrounding code: small, stateless, well-named functions.
 - A strategy is a class implementing `generate_signals(data) -> (entries, exits)`.
