@@ -143,7 +143,12 @@ def _execute(
     return BacktestResult(
         strategy_id=strategy_id,
         data_hash=data.content_hash,
-        config=config,
+        config=config.model_copy(update={
+            "calendar": data.calendar,
+            "annualization": int(annualization),
+            "delisting_returns": dict(data.delisting_returns),
+            "risk_free_note": "Sharpe gegen 0, Cash unverzinst",
+        }),
         periods_per_year=annualization,
         start=_to_date(close.index[0]),
         end=_to_date(close.index[-1]),

@@ -361,6 +361,12 @@ CAPITAL_MODELS: tuple[str, ...] = ("shared", "independent")
 class BacktestConfig(BaseModel):
     """Reproduzierbare Backtest-Annahmen. Wer hier rumdreht, dreht am Ergebnis."""
 
+    # Vom Runner aus den Marktdaten ergänzt. None heißt bei alten Ergebnissen
+    # unbekannt, ein leeres Mapping bedeutet keine symbolweisen Ausnahmen.
+    calendar: str | None = None
+    delisting_returns: dict[str, float] | None = None
+    risk_free_note: str | None = None
+
     cash: float = 100_000.0
     # Pro Order-Seite: vectorbt belastet `fees` bei Entry UND Exit — 2.0 hier
     # heißt 4 bps round-trip. Gleiche Konvention wie SymbolCosts.

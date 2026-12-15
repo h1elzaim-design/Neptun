@@ -24,7 +24,7 @@ from typing import Any, Literal
 import numpy as np
 from pydantic import BaseModel, Field
 
-from quantrace.backtest_runner import run_backtest
+from quantrace.backtest_runner import _resolve_annualization, run_backtest
 from quantrace.herkunft import Herkunft
 from quantrace.models import (
     BacktestConfig,
@@ -46,8 +46,6 @@ from quantrace.stats import (
 )
 
 log = logging.getLogger(__name__)
-
-PERIODS_PER_YEAR = 252.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -541,6 +539,7 @@ def sweep(
         )
 
     config = config or BacktestConfig()
+    annualization = _resolve_annualization(config, data)
     grid = _generate_param_grid(spec.param_space)
     total = len(grid)
 
@@ -640,7 +639,7 @@ def sweep(
             )
             best_dsr = dsr_res.dsr
             expected_max_annual = dsr_res.expected_max_sharpe_period * math.sqrt(
-                PERIODS_PER_YEAR
+                annualization
             )
             if runs[0].p_value is not None:
                 best_psr = 1.0 - runs[0].p_value
@@ -670,7 +669,9 @@ def sweep(
             # Resamples — die ehrliche Risiko-Angabe statt des einen Pfads.
             try:
                 bootstrap_summary = {
-                    "sharpe": bootstrap_sharpe_ci(winner_rets).to_dict(),
+                    "sharpe": bootstrap_sharpe_ci(
+                        winner_rets, periods_per_year=annualization
+                    ).to_dict(),
                     "max_drawdown": bootstrap_drawdown_distribution(
                         winner_rets
                     ).to_dict(),
@@ -712,7 +713,7 @@ def sweep(
 
     return SweepResult(
         strategy_id=spec.strategy_id,
-        periods_per_year=float(data.periods_per_year),
+        periods_per_year=annualization,
         param_space=spec.param_space,
         rank_by=rank_by,
         total_combinations=total,

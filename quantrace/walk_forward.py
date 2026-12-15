@@ -269,6 +269,7 @@ def walk_forward(
             len(data.frame.index),
         )
 
+    resolved_config = None
     folds: list[FoldResult] = []
     # OOS-Return-Pfade in Fold-Reihenfolge (= chronologisch, Test-Fenster
     # sind disjunkt) — Grundlage der gestitchten OOS-Inferenz unten.
@@ -324,6 +325,12 @@ def walk_forward(
         # im IS-Sweep gewählten Grid-Keys variieren.
         oos_spec = spec.model_copy(update={"params": {**spec.params, **chosen_params}})
         test_result = run_backtest(oos_spec, test_data, config=config)
+
+        if train_result.config != test_result.config or (
+            resolved_config is not None and resolved_config != test_result.config
+        ):
+            raise ValueError("Walk-Forward-Fenster haben unterschiedliche Backtest-Annahmen.")
+        resolved_config = test_result.config
 
         # 4. OOS-Signifikanz: p-Wert für H0 "true SR ≤ 0" aus den echten
         # Test-Returns (Mertens-SE mit Fold-eigenen Skew/Kurtosis-Momenten).
@@ -469,5 +476,5 @@ def walk_forward(
         oos_equity=oos_equity,
         # Ein Walk-Forward rechnet jeden Fold mit denselben Annahmen — die
         # Config gehört deshalb einmal an die Spitze, nicht pro Fold.
-        config=config,
+        config=resolved_config,
     )
