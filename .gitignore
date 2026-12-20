@@ -25,6 +25,8 @@ env
 **/env
 .env.*
 !.env.example
+# Wiederherstellungscodes (Vercel, GitHub, …) sind Zugangsdaten: sie umgehen 2FA.
+*recovery-codes*
 
 # Notebooks
 .ipynb_checkpoints/
