@@ -551,15 +551,14 @@ def read_instruments(
     # Ein LIST-Aufruf gegen den Prefix statt eines `exists` je Instrument.
     # Der Dateiname innerhalb der Partition steht nicht fest — DuckDBs
     # PARTITION_BY schreibt `data_0.parquet`, ein Einzel-Write `data.parquet`
-    # —, deshalb wird pro Instrument geglobt statt geraten.
+    # —, deshalb wird gelistet statt geraten. Gelistet wird vorab und parallel,
+    # nicht über Muster in `read_parquet` (siehe `storage.parquet_files`).
     vorhandene = materialised_keys()
     vorhanden = [i for i in instruments if i in vorhandene]
     if not vorhanden:
         return pd.DataFrame(), Adjustment(status="none")
 
-    pfade = [
-        storage.cache_path(f"{RESOLVED_PREFIX}/instrument={i}/*.parquet") for i in vorhanden
-    ]
+    pfade = storage.parquet_files([f"{RESOLVED_PREFIX}/instrument={i}" for i in vorhanden])
     con = storage._duckdb_conn()
     try:
         platzhalter = ",".join(["?"] * len(pfade))

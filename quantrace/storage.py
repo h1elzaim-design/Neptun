@@ -23,6 +23,7 @@ import logging
 import os
 import re
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
 
@@ -170,6 +171,67 @@ def list_children(relative: str = "") -> list[str]:
     if not path.is_dir():
         return []
     return sorted(p.name for p in path.iterdir())
+
+
+#: Gleichzeitige LIST-Anfragen in ``parquet_files``.
+_LIST_WORKERS = 16
+
+
+def parquet_files(partitionen: Sequence[str]) -> list[str]:
+    """Die Parquet-Dateien unter mehreren Lake-relativen Partitionen.
+
+    **Warum nicht DuckDB globben lassen.** Bekommt ``read_parquet`` eine Liste
+    von Mustern, löst es sie **nacheinander** auf, ein LIST je Muster. Gemessen
+    am 2026-12-20 gegen R2: 20 Instrumente als Muster 4,0 s, mit fertigen
+    Pfaden 0,7 s; 200 Partitionen parallel gelistet 2,4 s. Bei den rund 2.000
+    Instrumenten eines Aktien-Universums sind das Minuten nacheinander, und
+    **ein** hängendes LIST warf den ganzen Lauf weg (Run ``2b9895ce``). s3fs
+    wiederholt ein Timeout je Anfrage.
+
+    Geraten wird der Dateiname weiterhin nicht: neben ``data_0.parquet`` gibt
+    es Partitionen mit ``data_1.parquet``.
+
+    Raises
+    ------
+    FileNotFoundError
+        Wenn eine Partition keine Datei enthält. Sie wegzulassen hieße, ein
+        Papier still aus dem Universum zu nehmen.
+    """
+    ziele = [cache_path(p).rstrip("/") for p in partitionen]
+    if not ziele:
+        return []
+
+    if is_remote():
+        import fsspec
+
+        fs, _, _ = fsspec.get_fs_token_paths(ziele[0], storage_options=_s3_storage_options())
+
+        def dateien(ziel: str) -> list[str]:
+            bucket, _, prefix = ziel.removeprefix("s3://").partition("/")
+            gefunden: list[str] = []
+            weiter: dict[str, str] = {}
+            while True:
+                # Direkt statt über `fs.ls`: dessen Verzeichnis-Cache kann nach
+                # einem Neubau im selben Prozess veraltet sein.
+                seite = fs.call_s3("list_objects_v2", Bucket=bucket, Prefix=f"{prefix}/", **weiter)
+                gefunden += [f"s3://{bucket}/{o['Key']}" for o in seite.get("Contents", [])]
+                if not seite.get("IsTruncated"):
+                    return sorted(k for k in gefunden if k.endswith(".parquet"))
+                weiter = {"ContinuationToken": seite["NextContinuationToken"]}
+    else:
+
+        def dateien(ziel: str) -> list[str]:
+            return sorted(str(f) for f in Path(ziel).glob("*.parquet"))
+
+    with ThreadPoolExecutor(max_workers=min(_LIST_WORKERS, len(ziele))) as pool:
+        je_ziel = list(pool.map(dateien, ziele))
+
+    leer = [p for p, d in zip(partitionen, je_ziel, strict=True) if not d]
+    if leer:
+        raise FileNotFoundError(
+            f"{len(leer)} Partition(en) ohne Parquet-Datei: {', '.join(leer[:5])}"
+        )
+    return [f for d in je_ziel for f in d]
 
 
 def list_day_partitions(prefix: str) -> list[date]:
