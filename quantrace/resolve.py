@@ -1315,6 +1315,20 @@ def build_identity_map(
 #: Eine Marktseite liest die Karte sonst vier Mal (Detail, Profil zweimal,
 #: Chart). Sie ändert sich nur bei einem Rebuild — sechzig Sekunden reichen.
 _MANIFEST_TTL_S = 60.0
+
+
+def _lake_cache_s(default: float) -> float:
+    """``QUANTRACE_LAKE_CACHE_S`` überschreibt beide TTLs (Karte, Schlüsselliste).
+
+    Die API setzt es hoch (`api/main.py`): der Lake ist eingefroren, und jede
+    Erneuerung kostet den 512-MB-Dyno einen Parquet-Download bzw. ~26
+    LIST-Aufrufe gegen R2. Nightly und Loader bleiben bei den Defaults.
+    """
+    roh = os.environ.get("QUANTRACE_LAKE_CACHE_S", "").strip()
+    try:
+        return float(roh) if roh else default
+    except ValueError:
+        return default
 #: (pfad, monotonic-ts, frame). Der Pfad ist der Schlüssel: Tests und Prod
 #: zeigen auf verschiedene Lakes, und ein Cache ohne ihn würde die eine
 #: Welt als die andere ausgeben.
@@ -1475,7 +1489,7 @@ def read_manifest() -> pd.DataFrame:
     if (
         _manifest_memo is not None
         and _manifest_memo[0] == key
-        and now - _manifest_memo[1] < _MANIFEST_TTL_S
+        and now - _manifest_memo[1] < _lake_cache_s(_MANIFEST_TTL_S)
     ):
         return _manifest_memo[2].copy()
 
@@ -2313,7 +2327,7 @@ def materialised_keys() -> set[str]:
     if (
         _materialised_memo is not None
         and _materialised_memo[0] == key
-        and now - _materialised_memo[1] < _MATERIALISED_TTL_S
+        and now - _materialised_memo[1] < _lake_cache_s(_MATERIALISED_TTL_S)
     ):
         return set(_materialised_memo[2])
 
