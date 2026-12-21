@@ -673,6 +673,44 @@ def duckdb_threads() -> int:
     return n
 
 
+#: HTTP-Verhalten von DuckDB gegenüber R2.
+#:
+#: **Warum nicht die Vorgabe.** DuckDB gibt einem GET 30 s und drei
+#: Wiederholungen im Abstand von 0,1 / 0,4 / 1,6 s. Am 2026-12-21 starb ein
+#: Sweep über 2.054 Papiere nach fünf Minuten an genau einem GET, der so
+#: hing ("Timeout was reached"): bei 32 parallelen Lesern drosselt R2
+#: gelegentlich einzelne Verbindungen, und 2 s Geduld reichen dafür nicht.
+#: Mit acht Wiederholungen, 0,5 s Start und Faktor 2 wartet der letzte Versuch
+#: rund eine Minute; ein Lauf ist damit langsamer, statt nach Minuten
+#: ohne Ergebnis abzubrechen.
+DEFAULT_DUCKDB_HTTP = {
+    "http_timeout": 60,
+    "http_retries": 8,
+    "http_retry_wait_ms": 500,
+    "http_retry_backoff": 2,
+}
+
+
+def duckdb_http_settings() -> dict[str, int]:
+    """HTTP-Einstellungen für Lake-Reads, je Schlüssel überschreibbar mit
+    ``QUANTRACE_DUCKDB_<NAME>`` (z. B. ``QUANTRACE_DUCKDB_HTTP_RETRIES=12``).
+    Unbrauchbare Werte fallen mit einer Logzeile auf die Vorgabe zurück."""
+    werte: dict[str, int] = {}
+    for name, vorgabe in DEFAULT_DUCKDB_HTTP.items():
+        roh = os.environ.get(f"QUANTRACE_DUCKDB_{name.upper()}", "").strip()
+        try:
+            n = int(roh) if roh else vorgabe
+        except ValueError:
+            n = -1
+        if n < 0 or (name == "http_timeout" and n < 1):
+            log.warning(
+                "QUANTRACE_DUCKDB_%s=%r ungültig — Vorgabe %d gilt.", name.upper(), roh, vorgabe
+            )
+            n = vorgabe
+        werte[name] = n
+    return werte
+
+
 def _duckdb_conn():  # pragma: no cover - dünner Adapter
     import duckdb
 
@@ -711,6 +749,8 @@ def _duckdb_conn():  # pragma: no cover - dünner Adapter
         if sk:
             con.execute(f"SET s3_secret_access_key={_sql_literal(sk)};")
         con.execute(f"SET threads={duckdb_threads()};")
+        for name, wert in duckdb_http_settings().items():
+            con.execute(f"SET {name}={int(wert)};")
     return con
 
 
