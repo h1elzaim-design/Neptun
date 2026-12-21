@@ -150,7 +150,14 @@ class DataCoverage(BaseModel):
                 f"wegen Datenfehlern verworfen: {benannt}"
                 + (f" … und {rest} weitere" if rest > 0 else "")
             )
-        return "Gerechnet wurde auf weniger als angefordert — " + "; ".join(teile) + "."
+        # Der Einstieg sagt, *was* kurz ist: ein volles Fenster mit fehlenden
+        # Papieren ist eine andere Aussage als ein abgeschnittener Zeitraum.
+        einstieg = (
+            "Gerechnet wurde auf weniger als angefordert"
+            if self.truncated_start or self.truncated_end
+            else "Zeitraum vollständig, aber nicht alle Papiere"
+        )
+        return einstieg + " — " + "; ".join(teile) + "."
 
 
 class MarketData(BaseModel):

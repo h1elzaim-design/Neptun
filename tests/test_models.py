@@ -103,6 +103,7 @@ def test_coverage_meldet_ein_gekapptes_fenster(synthetic_md):
     assert not cov.complete
     fehlt = cov.shortfall()
     assert fehlt and "endet schon" in fehlt and "2030-01-01" in fehlt
+    assert fehlt.startswith("Gerechnet wurde auf weniger als angefordert")
 
 
 def test_coverage_zaehlt_fehlende_symbole_mit(synthetic_md):
@@ -115,6 +116,8 @@ def test_coverage_zaehlt_fehlende_symbole_mit(synthetic_md):
     assert cov.n_symbols_requested == len(synthetic_md.symbols) + 1
     assert cov.n_symbols_loaded == len(synthetic_md.symbols)
     assert "XLRE" in (cov.shortfall() or "")
+    # Das Fenster ist voll — der Satz darf nicht von „weniger Zeitraum" reden.
+    assert (cov.shortfall() or "").startswith("Zeitraum vollständig")
 
 
 def test_coverage_traegt_den_ausschluss_ins_ergebnis(synthetic_md):

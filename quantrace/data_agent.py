@@ -480,6 +480,9 @@ def _load_via_bulk(
             "Kursdateien liegen. → python scripts/build_resolved.py --top 500"
         )
 
+    # Schluss <= 0 ist Lücke oder Ende, kein Grund, das Papier zu verwerfen —
+    # sonst fliegen genau die Insolvenzen raus (LLFLQ, SPWRQ).
+    per_out = quality.nichtpositive_schlusskurse_als_luecke(per_out)
     report = quality.check_universe(
         per_out, calendar=calendar, expected_start=start, expected_end=end
     )

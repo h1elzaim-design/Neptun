@@ -171,6 +171,10 @@ def check_symbol(
             # abbricht. Ausgeschlossen wird es, nicht abgebrochen: siehe
             # `data_agent._unbrauchbare_symbole`.
             #
+            # **Im Bulk-Pfad kommt seit dem 2026-12-21 nichts mehr an:**
+            # `nichtpositive_schlusskurse_als_luecke` streicht die Zeilen
+            # vorher, weil der Ausschluss genau die Insolvenzen traf.
+            #
             # open/high/low bleiben Warnung: an ihnen wird nicht ausgefuehrt,
             # und ein Symbol wegen eines kaputten Eroeffnungskurses zu
             # verwerfen, waere teurer als die Auskunft wert ist.
@@ -269,3 +273,58 @@ def check_universe(frames: dict[str, pd.DataFrame], **kwargs) -> QualityReport:
     for sym, frame in frames.items():
         check_symbol(sym, frame, report=report, **kwargs)
     return report
+
+
+def nichtpositive_schlusskurse_als_luecke(
+    frames: dict[str, pd.DataFrame],
+) -> dict[str, pd.DataFrame]:
+    """Ein Schlusskurs ``<= 0`` ist keine Beobachtung — die Zeile fällt weg.
+
+    **Der Fall.** ``LLFLQ`` und ``SPWRQ`` notieren nach ihrer Insolvenz bei
+    0,0001–0,0002 $. Ein Tick darunter liefert EODHD als ``close 0,0000`` —
+    gerundet, nicht gehandelt. Bis zum 2026-12-21 war das ein ``error`` in
+    `check_symbol`, und `data_agent._unbrauchbare_symbole` warf das **ganze**
+    Papier aus dem Lauf: auch die Jahre, in denen es Mitglied war, und genau
+    den Absturz, für den ein survivorship-freier Datensatz geladen wird.
+    Ausgeschlossen wurden damit die Verlierer — der Fehler wirkt nach oben.
+
+    **Was stattdessen passiert.** Die Zeile wird gestrichen, wie die Nullbars
+    in `bulk_read._nullbars_als_luecke`. Die Unterscheidung danach trifft
+    `backtest_runner._close_untradable` an genau einem Merkmal:
+
+    * liegt **danach** noch ein positiver Kurs, ist es eine Lücke — die
+      Position wird durchgehalten;
+    * liegt keiner mehr danach (``<= 0`` am Ende der Reihe), endet das Papier
+      beim letzten positiven Schluss und wird als Delisting geschlossen, mit
+      dem Abschlag aus ``BacktestConfig.delisting_return``.
+
+    Das Symbol bleibt im Lauf und steht damit nicht mehr unter „verworfen".
+    open/high/low ``<= 0`` bei positivem Schluss bleiben Warnung wie bisher.
+    """
+    aus: dict[str, pd.DataFrame] = {}
+    befunde: list[str] = []
+    for sym, frame in frames.items():
+        if "close" not in frame.columns or frame.empty:
+            aus[sym] = frame
+            continue
+        close = frame["close"].astype(float)
+        weg = (close <= 0).fillna(False)
+        if not bool(weg.any()):
+            aus[sym] = frame
+            continue
+        positiv = close > 0
+        letzter = positiv[positiv].index[-1] if bool(positiv.any()) else None
+        schwanz = int((weg & (frame.index > letzter)).sum()) if letzter is not None else 0
+        befunde.append(
+            f"{sym}: {int(weg.sum())}"
+            + (f" (Reihe endet {pd.Timestamp(letzter).date()})" if schwanz else "")
+        )
+        aus[sym] = frame.loc[~weg.to_numpy()]
+    if befunde:
+        log.warning(
+            "%d Symbole mit Schlusskurs <= 0 — die Zeilen gelten als Lücke bzw. "
+            "als Ende der Reihe, das Symbol bleibt im Lauf: %s",
+            len(befunde),
+            "; ".join(befunde[:10]),
+        )
+    return aus

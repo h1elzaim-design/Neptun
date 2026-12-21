@@ -2171,7 +2171,14 @@ def resolve_membership(
         zuordnung=zuordnung,
         epochen=epochen,
         perioden_symbole=umgeschrieben,
-        fehlend=sorted(fehlend),
+        # **Fehlend ist, wer in keiner Periode aufgelöst wurde.** Fehlt ein
+        # Kürzel nur in einer späteren Periode, ist das das Ende des Papiers,
+        # nicht eine Datenlücke: der Screen wählt zum Stichtag auch Papiere,
+        # deren letzter Handelstag ein paar Sessions davor lag. Am 2026-12-21
+        # an `us_top500_liquid_v2` gemessen: 39 der 52 „fehlenden" Kürzel
+        # (YHOO, TWX, ESRX …) waren geladen und gerechnet und standen trotzdem
+        # unter „ohne Daten".
+        fehlend=sorted(fehlend - set(je_code)),
         mehrdeutig=mehrdeutig,
     )
 
