@@ -37,12 +37,14 @@ sie ignoriert, tut das sichtbar.
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date
+from typing import Any
 
 import pandas as pd
 
@@ -56,6 +58,47 @@ from quantrace.invarianten import pruefe as invarianten_pruefen
 from quantrace.resolve import RESOLVED_PREFIX, materialised_keys
 
 log = logging.getLogger(__name__)
+
+
+@dataclass
+class Lesekontext:
+    """Was ein Universums-Load über seine Blöcke hinweg teilt (#Bündel).
+
+    Gesetzt von `read_instruments_blockweise`, gelesen in `read_instruments`
+    und den Actions-Helfern. Ohne Kontext (Chart, Kapazität, Regime) liest
+    alles wie bisher.
+
+    * ``buendel`` — ein `quantrace.buendel.Buendel`: der Kurs-Read geht an die
+      lokale Datei statt an je eine Datei pro Papier.
+    * ``mitschnitt`` — ein `quantrace.buendel.Mitschnitt`: der Kurs-Read
+      schreibt jeden Block erst auf die Platte; daraus wird das Bündel.
+    * ``spiegeln`` — die Actions-Zusammenfassungen von der Platte lesen.
+    * ``tage`` / ``konsolidiert`` — die LISTs der Tagespartitionen und die
+      Tageslisten der Zusammenfassungen, **einmal je Load** statt je Block. Vor
+      dem Kontext fragte jeder der 21 Blöcke eines Top-500-Laufs sie neu ab.
+    """
+
+    buendel: Any = None
+    mitschnitt: Any = None
+    spiegeln: bool = False
+    tage: dict[str, list[date]] = field(default_factory=dict)
+    konsolidiert: dict[str, set[date] | None] = field(default_factory=dict)
+
+
+_kontext: contextvars.ContextVar[Lesekontext | None] = contextvars.ContextVar(
+    "bulk_read_kontext", default=None
+)
+
+
+def _tage(prefix: str) -> list[date]:
+    """`storage.list_day_partitions`, im Lesekontext einmal je Load."""
+    k = _kontext.get()
+    if k is None:
+        return storage.list_day_partitions(prefix)
+    if prefix not in k.tage:
+        k.tage[prefix] = storage.list_day_partitions(prefix)
+    return k.tage[prefix]
+
 
 #: Ab hier ist ein Actions-Read **über die Tagespartitionen** (ein GET je Tag,
 #: zwei Feeds) auf Herokus 30s-Router-Timeout nicht mehr verlässlich —
@@ -95,6 +138,7 @@ def _max_adjust_window_days() -> int:
             _DEFAULT_MAX_ADJUST_WINDOW_DAYS,
         )
         return _DEFAULT_MAX_ADJUST_WINDOW_DAYS
+
 
 #: EODHDs Platzhalter für „kein Kurs ermittelbar" — kein Nullwert, sondern eine
 #: konkrete Zahl, die wie ein echter Kurs aussieht. Steht in **beiden**
@@ -141,9 +185,7 @@ def dollar_volume(frame: pd.DataFrame) -> pd.Series:
     aus_adjustiert = adjusted * volume
     # Der Sentinel ist kein Kurs. Wo er steht, trägt die betroffene Schätzung
     # nichts bei — sonst gewänne sie das Minimum mit einer Fantasiezahl.
-    aus_adjustiert = aus_adjustiert.where(
-        (adjusted > 0) & (adjusted != EODHD_NULL_PRICE_SENTINEL)
-    )
+    aus_adjustiert = aus_adjustiert.where((adjusted > 0) & (adjusted != EODHD_NULL_PRICE_SENTINEL))
     roh = roh.where((close > 0) & (close != EODHD_NULL_PRICE_SENTINEL))
     return pd.concat([roh, aus_adjustiert], axis=1).min(axis=1)
 
@@ -241,7 +283,7 @@ class Adjustment:
 
 
 def _actions_window(prefix: str) -> tuple[date | None, date | None]:
-    days = storage.list_day_partitions(prefix)
+    days = _tage(prefix)
     return (min(days), max(days)) if days else (None, None)
 
 
@@ -271,6 +313,15 @@ def schreibe_konsolidiert(prefix: str, daten: pd.DataFrame, tage: Sequence[date]
 
 def _konsolidierte_tage(prefix: str) -> set[date] | None:
     """Die abgedeckten Tage, oder ``None``, wenn es keine Zusammenfassung gibt."""
+    k = _kontext.get()
+    if k is not None:
+        if prefix not in k.konsolidiert:
+            k.konsolidiert[prefix] = _konsolidierte_tage_lesen(prefix)
+        return k.konsolidiert[prefix]
+    return _konsolidierte_tage_lesen(prefix)
+
+
+def _konsolidierte_tage_lesen(prefix: str) -> set[date] | None:
     pfad, tage_pfad = konsolidiert_pfade(prefix)
     if not storage.exists(pfad) or not storage.exists(tage_pfad):
         return None
@@ -297,12 +348,17 @@ def _aus_konsolidiert(
     if abgedeckt is None or not gebraucht <= abgedeckt:
         return None
     pfad, _ = konsolidiert_pfade(prefix)
+    k = _kontext.get()
+    if k is not None and k.spiegeln:
+        # Dieselbe Datei, nur von der Platte — und damit dieselbe Antwort.
+        from quantrace import buendel
+
+        pfad = buendel.spiegeln(pfad)
     con = storage._duckdb_conn()
     try:
         codes_ph = ",".join(["?"] * len(codes))
         return con.execute(
-            f"SELECT * FROM read_parquet(?) "
-            f"WHERE code IN ({codes_ph}) AND date >= ? AND date <= ?",
+            f"SELECT * FROM read_parquet(?) WHERE code IN ({codes_ph}) AND date >= ? AND date <= ?",
             [pfad, *codes, str(start), str(end)],
         ).df()
     except Exception as exc:  # pragma: no cover - defekte Datei
@@ -324,7 +380,7 @@ def _zusammenfassung_deckt(start: date, end: date) -> bool:
     kann sie auch nicht in der Zusammenfassung haben.
     """
     for prefix in (US_SPLITS_PREFIX, US_DIVIDENDS_PREFIX):
-        tage = storage.list_day_partitions(prefix)
+        tage = _tage(prefix)
         gebraucht = {d for d in tage if start <= d <= end}
         if not gebraucht:
             continue  # nichts zu lesen — kein Grund für die Bremse
@@ -351,7 +407,7 @@ def _read_actions(prefix: str, codes: list[str], start: date, end: date) -> pd.D
     30-Sekunden-Timeout auf Heroku (H12), der als "Max"-Chart aufschlug. Der
     exakte Pfad braucht kein LIST, nur ein GET.
     """
-    days = storage.list_day_partitions(prefix)
+    days = _tage(prefix)
     if not days or not codes:
         return pd.DataFrame()
     im_fenster = [d for d in days if start <= d <= end]
@@ -369,9 +425,7 @@ def _read_actions(prefix: str, codes: list[str], start: date, end: date) -> pd.D
     if aus_zusammenfassung is not None:
         return aus_zusammenfassung
 
-    pfade = [
-        storage.cache_path(f"{prefix}/date={d.isoformat()}/data.parquet") for d in im_fenster
-    ]
+    pfade = [storage.cache_path(f"{prefix}/date={d.isoformat()}/data.parquet") for d in im_fenster]
     con = storage._duckdb_conn()
     try:
         dateien = ",".join(["?"] * len(pfade))
@@ -558,15 +612,49 @@ def read_instruments(
     if not vorhanden:
         return pd.DataFrame(), Adjustment(status="none")
 
-    pfade = storage.parquet_files([f"{RESOLVED_PREFIX}/instrument={i}" for i in vorhanden])
+    kontext = _kontext.get()
+    buendel = kontext.buendel if kontext is not None else None
     con = storage._duckdb_conn()
     try:
-        platzhalter = ",".join(["?"] * len(pfade))
-        sql = (
-            f"SELECT * FROM read_parquet([{platzhalter}], union_by_name=true) "
-            "WHERE date >= ? AND date <= ? ORDER BY instrument, date"
-        )
-        prices = con.execute(sql, [*pfade, str(start), str(end)]).df()
+        if buendel is not None and set(vorhanden) <= buendel.instrumente:
+            # **Dieselbe Abfrage, andere Quelle.** Das Bündel hält die
+            # Rohzeilen derselben Dateien; der Bereich vor dem `IN` lässt
+            # DuckDB über die Min/Max-Statistik nur die Row-Groups des Blocks
+            # lesen.
+            inst_ph = ",".join(["?"] * len(vorhanden))
+            sql = (
+                "SELECT * FROM read_parquet(?, union_by_name=true, hive_partitioning=false) "
+                f"WHERE instrument >= ? AND instrument <= ? AND instrument IN ({inst_ph}) "
+                "AND date >= ? AND date <= ? ORDER BY instrument, date"
+            )
+            parameter = [
+                str(buendel.pfad),
+                min(vorhanden),
+                max(vorhanden),
+                *vorhanden,
+                str(start),
+                str(end),
+            ]
+        else:
+            pfade = storage.parquet_files([f"{RESOLVED_PREFIX}/instrument={i}" for i in vorhanden])
+            mitschnitt = kontext.mitschnitt if kontext is not None else None
+            lokal = mitschnitt.aufnehmen(con, pfade, vorhanden) if mitschnitt else None
+            if lokal is not None:
+                # Der Block liegt jetzt ganz auf der Platte (fürs Bündel);
+                # gefiltert wird dort, mit derselben Abfrage wie sonst.
+                sql = (
+                    "SELECT * FROM read_parquet(?, union_by_name=true, hive_partitioning=false) "
+                    "WHERE date >= ? AND date <= ? ORDER BY instrument, date"
+                )
+                parameter = [lokal, str(start), str(end)]
+            else:
+                platzhalter = ",".join(["?"] * len(pfade))
+                sql = (
+                    f"SELECT * FROM read_parquet([{platzhalter}], union_by_name=true) "
+                    "WHERE date >= ? AND date <= ? ORDER BY instrument, date"
+                )
+                parameter = [*pfade, str(start), str(end)]
+        prices = con.execute(sql, parameter).df()
     finally:
         con.close()
 
@@ -616,9 +704,15 @@ def read_instruments(
     # Beide Feeds parallel statt seriell: zwei unabhängige R2-Reads, die sich
     # nicht in die Quere kommen — seriell war das genau die Verdopplung, die
     # ein grenzwertiges Fenster über die 30s kippte.
+    # Je Thread eine Kopie des Kontexts: ein ``Context`` lässt sich nicht von
+    # zwei Threads zugleich betreten, und ohne Kopie sähe der Pool keinen.
     with ThreadPoolExecutor(max_workers=2) as pool:
-        f_splits = pool.submit(_read_actions, US_SPLITS_PREFIX, codes, start, end)
-        f_divs = pool.submit(_read_actions, US_DIVIDENDS_PREFIX, codes, start, end)
+        f_splits = pool.submit(
+            contextvars.copy_context().run, _read_actions, US_SPLITS_PREFIX, codes, start, end
+        )
+        f_divs = pool.submit(
+            contextvars.copy_context().run, _read_actions, US_DIVIDENDS_PREFIX, codes, start, end
+        )
         splits = f_splits.result()
         divs = f_divs.result()
 
@@ -719,6 +813,7 @@ def read_instruments_blockweise(
     versuche: int = DEFAULT_LESEVERSUCHE,
     warte_s: float | None = None,
     nach_block=None,
+    kontext: Lesekontext | None = None,
 ):
     """``read_instruments`` in Blöcken — Spitzenspeicher je Block statt je Universum.
 
@@ -749,6 +844,9 @@ def read_instruments_blockweise(
             # roh), fasst die Liste nicht an — sonst zählte er die Befunde des
             # vorigen Blocks ein zweites Mal.
             _letzte_befunde.clear()
+            # Nur um den Read gesetzt, nicht über das `yield`: was der Aufrufer
+            # zwischen zwei Blöcken tut, soll keinen Kontext erben.
+            marke = _kontext.set(kontext) if kontext is not None else None
             try:
                 frame, info = read_instruments(teil, start, end, adjust=adjust)
                 break
@@ -758,9 +856,18 @@ def read_instruments_blockweise(
                 pause = warte_s * versuch
                 log.warning(
                     "Block %d–%d von %d: Lesefehler (%s) — Versuch %d von %d in %.0fs.",
-                    von + 1, von + len(teil), n, exc, versuch + 1, versuche, pause,
+                    von + 1,
+                    von + len(teil),
+                    n,
+                    exc,
+                    versuch + 1,
+                    versuche,
+                    pause,
                 )
                 time.sleep(pause)
+            finally:
+                if marke is not None:
+                    _kontext.reset(marke)
         befunde.extend(_letzte_befunde)
         yield teil, frame, info
         del frame
@@ -902,7 +1009,9 @@ def _apply_actions(
                 # andere wären Objekte für einen Bericht, der sie kürzt.
                 entschieden_hier = any(e.code == code for e in entscheidungen.values())
                 inv_befunde = invarianten_pruefen(
-                    teil, str(instrument), code,
+                    teil,
+                    str(instrument),
+                    code,
                     je_invariante=None if entschieden_hier else MAX_JE_INVARIANTE,
                 )
                 befunde.extend(_fuer_den_bericht(inv_befunde))
@@ -911,11 +1020,16 @@ def _apply_actions(
                 # ins Register — auch die, die der Lesepfad selbst behandelt.
                 # Wer später fragt „warum fehlt dort eine Zeile", findet die
                 # Antwort im Bericht statt im Log von damals.
-                for pos in range(len(k)):
-                    art = k["art"].iloc[pos]
+                #
+                # Über das numpy-Array statt `k["art"].iloc[pos]`: zwei
+                # Spaltenzugriffe je Zeile waren mit Abstand der teuerste Teil
+                # des Ladens (2,6 Mio. pandas-Aufrufe bei 600 Papieren).
+                arten = k["art"].to_numpy()
+                for pos in range(len(arten)):
+                    art = arten[pos]
                     if not art:
                         continue
-                    if pos and k["art"].iloc[pos - 1] == art:
+                    if pos and arten[pos - 1] == art:
                         continue  # nur der Beginn eines Abschnitts
                     befunde.append(
                         Befund(
@@ -926,9 +1040,7 @@ def _apply_actions(
                             belege={
                                 "f_vorher": float(kurve.iloc[pos - 1]) if pos else None,
                                 "f": float(kurve.iloc[pos]),
-                                "close_vorher": float(close_roh.iloc[pos - 1])
-                                if pos
-                                else None,
+                                "close_vorher": float(close_roh.iloc[pos - 1]) if pos else None,
                                 "close": float(close_roh.iloc[pos]),
                                 "n_zeilen": int((k["art"] == art).sum()),
                             },
@@ -945,7 +1057,10 @@ def _apply_actions(
                 # beginnt beim falschen Detektor. Dieselbe Falle wie beim
                 # `DENIED: denied` des Loaders (PLAN.md §9.4).
                 aus_register: set[int] = set()
-                for pos, tag in enumerate(teil["date"]):
+                # Ohne Eintrag für diesen Code trifft kein Schlüssel
+                # (`Entscheidung.schluessel` beginnt mit dem Code) — die
+                # Schleife über jede Zeile ist dann nur Formatieren.
+                for pos, tag in enumerate(teil["date"] if entschieden_hier else ()):
                     e = entscheidungen.get(f"{code}@{tag.isoformat()}")
                     if e is None:
                         continue
@@ -953,9 +1068,7 @@ def _apply_actions(
                         schlecht[pos] = True
                         aus_register.add(pos)
                     elif e.was == "aktion" and e.faktor:
-                        split_map[(code, tag)] = (
-                            split_map.get((code, tag), 1.0) * e.faktor
-                        )
+                        split_map[(code, tag)] = split_map.get((code, tag), 1.0) * e.faktor
                         schlecht[pos] = False
                     elif e.was == "akzeptieren":
                         schlecht[pos] = False
@@ -986,9 +1099,7 @@ def _apply_actions(
                     if entschieden:
                         entschieden_raus[str(instrument)] = entschieden
                     if int(schlecht.sum()) - entschieden:
-                        einheiten_raus[str(instrument)] = (
-                            int(schlecht.sum()) - entschieden
-                        )
+                        einheiten_raus[str(instrument)] = int(schlecht.sum()) - entschieden
                     teil = teil.loc[~schlecht].reset_index(drop=True)
                     if teil.empty:
                         continue
@@ -1075,4 +1186,4 @@ def _apply_actions(
     return frame, unadjustierbar
 
 
-__all__ = ["Adjustment", "read_instruments", "read_instruments_blockweise"]
+__all__ = ["Adjustment", "Lesekontext", "read_instruments", "read_instruments_blockweise"]

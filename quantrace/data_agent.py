@@ -42,6 +42,7 @@ log = logging.getLogger(__name__)
 DEFAULT_CACHE_DIR = storage.DEFAULT_LOCAL_DIR
 _OHLCV = ["open", "high", "low", "close", "volume"]
 
+
 def load_universe(
     universe: str,
     symbols: list[str],
@@ -115,8 +116,16 @@ def load_universe(
         )
     else:
         md = _load_via_openbb_cache(
-            universe, symbols, start, end, timeframe, provider, adjusted, cache_dir,
-            force_refresh, calendar,
+            universe,
+            symbols,
+            start,
+            end,
+            timeframe,
+            provider,
+            adjusted,
+            cache_dir,
+            force_refresh,
+            calendar,
         )
 
     # Nachträglich statt durch drei Ladepfade gereicht: die Klasse ist eine
@@ -227,34 +236,19 @@ def _erloes_annahmen(
     return {kandidaten[i]: 0.0 for i in lebend}
 
 
-def _load_via_bulk(
+def _aufloesen(
     universe: str,
     symbols: list[str],
     start: date,
     end: date,
-    timeframe: Timeframe,
-    adjusted: bool,
-    calendar: str | None = None,
-    membership: Membership | None = None,
-) -> tuple[MarketData, Membership | None]:
-    """Universum aus dem EODHD-Bulk laden — über Schicht 2, nicht über Ticker.
+    membership: Membership | None,
+) -> tuple[dict[str, str], list[str], Membership | None]:
+    """Symbole → Instrumente, so wie `_load_via_bulk` sie lädt.
 
-    Der Unterschied zum Tiingo-Pfad ist nicht die Quelle, sondern die
-    **Identität**: dort ist der Ticker der Schlüssel, hier wird er zum
-    Zeitpunkt der Anfrage auf ein Instrument aufgelöst. Ein Code, der im
-    Fenster den Besitzer gewechselt hat, führt zu einem Abbruch statt zu einer
-    stillschweigend verketteten Reihe (`resolve.AmbiguousCodeError`).
-
-    **Adjustiert wird aus den eigenen Corporate Actions.** Fehlen sie für das
-    Fenster, ist die Reihe roh — und dieser Loader sagt es, statt sie als
-    Total Return durchgehen zu lassen. Bei ``adjusted=True`` ist eine nicht
-    adjustierbare Reihe ein **Fehler**: wer Total Return anfordert und Rohkurse
-    bekommt, rechnet mit einem Vorzeichenfehler weiter.
+    Eigene Funktion, damit `scripts/build_universe_bundle.py` dieselben
+    Instrumente bündelt, die ein Lauf später anfragt.
     """
-    from quantrace import bulk_read, resolve
-
-    if timeframe is not Timeframe.DAILY:
-        raise ValueError("Der Bulk-Lake führt ausschließlich Tagesdaten.")
+    from quantrace import resolve
 
     if membership is not None:
         # **Je Mitgliedschaftsperiode auflösen, nicht über das ganze Fenster.**
@@ -292,6 +286,110 @@ def _load_via_bulk(
             )
     else:
         aufgeloest, fehlend = resolve.resolve_symbols(symbols, start, end)
+    return aufgeloest, list(fehlend), membership
+
+
+def _ergebnis_suchen(
+    universe: str,
+    aufgeloest: dict[str, str],
+    fehlend: list[str],
+    start: date,
+    end: date,
+    adjusted: bool,
+    calendar: str | None,
+):
+    """Schlüssel des fertigen Ergebnisses — ``(ergebnis, kontext, stand)``.
+
+    ``ergebnis`` ist ``None``, wenn die Bündel aus sind oder das Universum zu
+    klein. Der Kontext trägt die Tageslisten der Actions schon, damit ein
+    Fehlschlag sie nicht ein zweites Mal abfragt.
+    """
+    from quantrace import buendel, bulk_read
+    from quantrace.instruments import US_DIVIDENDS_PREFIX, US_SPLITS_PREFIX
+
+    if buendel.modus() == "aus" or len(set(aufgeloest.values())) < buendel.mindestzahl():
+        return None, None, None
+    kontext = bulk_read.Lesekontext(spiegeln=True)
+    try:
+        stand = buendel.lake_stand()
+        actions: dict[str, object] = {}
+        for prefix in (US_SPLITS_PREFIX, US_DIVIDENDS_PREFIX):
+            tage = storage.list_day_partitions(prefix)
+            kontext.tage[prefix] = tage
+            daten, tage_pfad = bulk_read.konsolidiert_pfade(prefix)
+            actions[prefix] = {
+                "tage": buendel.mengen_hash(d.isoformat() for d in tage),
+                "konsolidiert": buendel.datei_version(daten),
+                "konsolidiert_tage": buendel.datei_version(tage_pfad),
+            }
+        schluessel = buendel.ergebnis_schluessel(
+            stand=stand,
+            zuordnung=aufgeloest,
+            fehlend=fehlend,
+            start=start,
+            end=end,
+            adjusted=adjusted,
+            calendar=calendar,
+            actions=actions,
+        )
+    except Exception as exc:  # noqa: BLE001 - das Bündel ist eine Abkürzung
+        log.warning("%s: Ergebnis-Schlüssel nicht bestimmbar (%s).", universe, exc)
+        return None, kontext, None
+    return buendel.Ergebnis(universe, schluessel), kontext, stand
+
+
+def _lesekontext(universe: str, instrumente: list[str], kontext=None, stand=None):
+    """Bündel suchen oder Mitschnitt starten — ``None`` heisst: wie bisher lesen.
+
+    Jeder Fehler hier endet im alten Lesepfad, nie im Abbruch des Laufs.
+    """
+    from quantrace import buendel, bulk_read
+
+    modus = buendel.modus()
+    if modus == "aus" or len(instrumente) < buendel.mindestzahl():
+        return None
+    kontext = kontext or bulk_read.Lesekontext(spiegeln=True)
+    try:
+        stand = stand or buendel.lake_stand()
+        vorhanden = set(instrumente) & bulk_read.materialised_keys()
+        kontext.buendel = buendel.finden(universe, vorhanden, stand=stand)
+        if kontext.buendel is None and modus == "auto":
+            kontext.mitschnitt = buendel.Mitschnitt(universe, stand)
+    except Exception as exc:  # noqa: BLE001 - das Bündel ist eine Abkürzung
+        log.warning("%s: Bündel nicht verfügbar (%s) — lese je Papier.", universe, exc)
+    return kontext
+
+
+def _load_via_bulk(
+    universe: str,
+    symbols: list[str],
+    start: date,
+    end: date,
+    timeframe: Timeframe,
+    adjusted: bool,
+    calendar: str | None = None,
+    membership: Membership | None = None,
+) -> tuple[MarketData, Membership | None]:
+    """Universum aus dem EODHD-Bulk laden — über Schicht 2, nicht über Ticker.
+
+    Der Unterschied zum Tiingo-Pfad ist nicht die Quelle, sondern die
+    **Identität**: dort ist der Ticker der Schlüssel, hier wird er zum
+    Zeitpunkt der Anfrage auf ein Instrument aufgelöst. Ein Code, der im
+    Fenster den Besitzer gewechselt hat, führt zu einem Abbruch statt zu einer
+    stillschweigend verketteten Reihe (`resolve.AmbiguousCodeError`).
+
+    **Adjustiert wird aus den eigenen Corporate Actions.** Fehlen sie für das
+    Fenster, ist die Reihe roh — und dieser Loader sagt es, statt sie als
+    Total Return durchgehen zu lassen. Bei ``adjusted=True`` ist eine nicht
+    adjustierbare Reihe ein **Fehler**: wer Total Return anfordert und Rohkurse
+    bekommt, rechnet mit einem Vorzeichenfehler weiter.
+    """
+    from quantrace import bulk_read
+
+    if timeframe is not Timeframe.DAILY:
+        raise ValueError("Der Bulk-Lake führt ausschließlich Tagesdaten.")
+
+    aufgeloest, fehlend, membership = _aufloesen(universe, symbols, start, end, membership)
     if not aufgeloest:
         raise RuntimeError(
             f"Kein Symbol aus {universe} ist im Bulk-Lake für {start}..{end} aufgelöst. "
@@ -303,7 +401,11 @@ def _load_via_bulk(
         # survivorship-freien Bestands. Aber es wird gesagt.
         log.warning(
             "%s: %d Symbole ohne Daten in %s..%s: %s",
-            universe, len(fehlend), start, end, ", ".join(sorted(fehlend)),
+            universe,
+            len(fehlend),
+            start,
+            end,
+            ", ".join(sorted(fehlend)),
         )
 
     rueckwaerts = {v: k for k, v in aufgeloest.items()}
@@ -314,34 +416,63 @@ def _load_via_bulk(
 
     instrumente = sorted(aufgeloest.values())
     fortschritt.stufe("laden", total=len(instrumente), einheit="Papiere")
+
+    # **Erst das fertige Ergebnis.** Die Rohzeilen zu lesen ist nur ein Teil
+    # der Ladezeit; der grössere ist Bereinigung, Invarianten und
+    # Adjustierung (gemessen 2026-12-21: ~40 s für 600 Papiere ohne jedes
+    # Netz). Bei eingefrorenem Lake ist das Ergebnis je Fenster immer dasselbe.
+    ergebnis, vorab, stand = _ergebnis_suchen(
+        universe, aufgeloest, fehlend, start, end, adjusted, calendar
+    )
+    if ergebnis is not None:
+        fertig = ergebnis.laden()
+        if fertig is not None:
+            log.info("%s: fertiges Ergebnis %s aus dem Bündel.", universe, ergebnis.schluessel)
+            fortschritt.stand(len(instrumente))
+            return fertig, membership
     per_out: dict[str, pd.DataFrame] = {}
     unadjustable: dict[str, str] = {}
     gelesen = False
-    for _teil, long_df, info in bulk_read.read_instruments_blockweise(
-        instrumente,
-        start,
-        end,
-        adjust=adjusted,
-        nach_block=lambda fertig, _gesamt: fortschritt.stand(fertig),
-    ):
-        if long_df.empty:
-            continue
-        gelesen = True
-        if adjusted and not info.is_total_return:
-            raise RuntimeError(
-                f"{universe}: adjusted=True angefordert, aber die Reihen sind nicht "
-                f"adjustierbar — {info.warning()} "
-                "Entweder Splits/Dividenden für das Fenster laden oder adjusted=False "
-                "setzen und die Rohreihe bewusst verwenden."
-            )
-        unadjustable.update(info.unadjustable)
-        for instrument, teil in long_df.groupby("instrument"):
-            name = rueckwaerts.get(str(instrument), str(instrument))
-            f = teil.copy()
-            f["date"] = pd.to_datetime(f["date"])
-            f = f.set_index("date").sort_index()
-            per_out[name] = f[[c for c in _OHLCV if c in f.columns]]
-        del long_df
+    # Ein vorgebautes Bündel ersetzt die ~2.000 Einzel-Reads; fehlt es, wird es
+    # beim Lesen mitgeschnitten und für den nächsten Lauf abgelegt
+    # (`quantrace/buendel.py`).
+    kontext = _lesekontext(universe, instrumente, vorab, stand)
+    mitschnitt = kontext.mitschnitt if kontext is not None else None
+    try:
+        for _teil, long_df, info in bulk_read.read_instruments_blockweise(
+            instrumente,
+            start,
+            end,
+            adjust=adjusted,
+            nach_block=lambda fertig, _gesamt: fortschritt.stand(fertig),
+            kontext=kontext,
+        ):
+            if long_df.empty:
+                continue
+            gelesen = True
+            if adjusted and not info.is_total_return:
+                raise RuntimeError(
+                    f"{universe}: adjusted=True angefordert, aber die Reihen sind nicht "
+                    f"adjustierbar — {info.warning()} "
+                    "Entweder Splits/Dividenden für das Fenster laden oder adjusted=False "
+                    "setzen und die Rohreihe bewusst verwenden."
+                )
+            unadjustable.update(info.unadjustable)
+            for instrument, teil in long_df.groupby("instrument"):
+                name = rueckwaerts.get(str(instrument), str(instrument))
+                f = teil.copy()
+                f["date"] = pd.to_datetime(f["date"])
+                f = f.set_index("date").sort_index()
+                per_out[name] = f[[c for c in _OHLCV if c in f.columns]]
+            del long_df
+    except BaseException:
+        if mitschnitt is not None:
+            mitschnitt.verwerfen()
+        raise
+    if mitschnitt is not None:
+        # Wirft nie: ein gescheitertes Bündel kostet den nächsten Lauf Zeit,
+        # nicht diesen sein Ergebnis.
+        mitschnitt.abschliessen()
 
     if not gelesen:
         raise RuntimeError(
@@ -416,12 +547,21 @@ def _load_via_bulk(
     )
     # Die Mitgliedschaft kommt mit zurück: sie kann oben auf Anzeigenamen
     # umgeschrieben worden sein, und der Aufrufer maskiert damit.
+    if ergebnis is not None and _bundle_modus() == "auto":
+        ergebnis.ablegen(md)
     return md, membership
+
+
+def _bundle_modus() -> str:
+    from quantrace import buendel
+
+    return buendel.modus()
 
 
 # ---------------------------------------------------------------------------
 # Legacy-Pfad (openbb): kombinierter Universum-Cache
 # ---------------------------------------------------------------------------
+
 
 def _cache_filename(
     universe: str, timeframe: Timeframe, start: date, end: date, provider: str
@@ -437,9 +577,7 @@ def _flatten(frame: pd.DataFrame) -> pd.DataFrame:
 
 def _unflatten(frame: pd.DataFrame) -> pd.DataFrame:
     if not isinstance(frame.columns, pd.MultiIndex):
-        frame.columns = pd.MultiIndex.from_tuples(
-            [tuple(c.split("|", 1)) for c in frame.columns]
-        )
+        frame.columns = pd.MultiIndex.from_tuples([tuple(c.split("|", 1)) for c in frame.columns])
     frame.columns.names = ["symbol", "field"]
     frame.index = pd.to_datetime(frame.index)
     return frame

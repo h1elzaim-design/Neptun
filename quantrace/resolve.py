@@ -1891,11 +1891,28 @@ def _materialise_unlocked(rows, karte, glob, ziel, ab) -> int:
         _kopieren(con, glob, ziel, ab, rows)
     finally:
         con.close()
+        # Auch nach einem Abbruch: geräumt ist geräumt. Der Stempel geht in
+        # den Fingerabdruck der Universums-Bündel ein — ein Bündel vom alten
+        # Stand passt danach nicht mehr (`quantrace/buendel.py`).
+        _stempeln()
 
     # Was wirklich entstanden ist, sagt der Lake — nicht die Absicht. Bei
     # einem Instrument ohne passende Kurszeile schreibt DuckDB keine Partition.
     _drop_materialised_cache()
     return len(materialised_keys() & {r["instrument"] for r in rows})
+
+
+def _stempeln() -> None:
+    try:
+        from quantrace import buendel
+
+        buendel.schreibe_stempel()
+    except Exception as exc:  # noqa: BLE001 - der Stempel darf das Schreiben nicht kippen
+        log.warning(
+            "Stempel für die Universums-Bündel nicht geschrieben (%s) — "
+            "vorhandene Bündel vor dem nächsten Lauf löschen: bundles/",
+            exc,
+        )
 
 
 class MaterialiseUnvollstaendigError(RuntimeError):
@@ -2373,6 +2390,9 @@ def prune_stale(imap: IdentityMap, *, partial: bool = False, dry_run: bool = Fal
         storage.delete_tree(storage.cache_path(f"{RESOLVED_PREFIX}/instrument={key}"))
     if veraltet:
         _drop_materialised_cache()
+        # Gelöschte Kursdateien ändern, was ein Universum lädt — das fertige
+        # Ergebnis im Bündel ist danach veraltet.
+        _stempeln()
         log.info(
             "Schicht 2 aufgeräumt: %d verwaiste Instrument-Partitionen entfernt.", len(veraltet)
         )
