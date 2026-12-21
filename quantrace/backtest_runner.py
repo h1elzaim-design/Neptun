@@ -16,8 +16,10 @@ Kapitalmodell (ADR-003):
 
 from __future__ import annotations
 
+import gc
 import logging
 from collections.abc import Mapping
+from contextlib import contextmanager
 from datetime import date
 from typing import TYPE_CHECKING
 
@@ -93,6 +95,51 @@ def _execute(
     except ImportError as e:
         raise ImportError("vectorbt nicht installiert. `pip install vectorbt`.") from e
 
+    # **Ohne vectorbts Instanz-Cache, und mit Aufräumen am Ende.** Gemessen am
+    # 2026-12-21 (400 Papiere × 6.709 Bars, je Kursfeld 20 MiB): ein Backtest
+    # hielt bis zu seinem Ende rund 13 Felder dieser Grösse, und **nach** dem
+    # Ende immer noch 12. Zwei Ursachen, beide ohne Einfluss auf das Ergebnis:
+    #
+    # * ``cached_method`` legt jedes Zwischenergebnis (``assets``,
+    #   ``asset_value``, ``cash`` …) im Portfolio ab, und zwar in einem Zyklus
+    #   (Closure → Instanz → ``__dict__`` → Closure). Abgeräumt wird das erst vom
+    #   zyklischen GC — und der zählt Objekte, keine Bytes. In einem Sweep
+    #   stapelten sich so die Reste mehrerer Kombinationen übereinander.
+    # * Signale, Masken und Gewichte lebten als Locals bis zum Return, obwohl
+    #   das Portfolio sie nach dem Bau nicht mehr braucht.
+    #
+    # Bei 2.054 Papieren ist ein Feld 105 MiB gross — dort ist das der
+    # Unterschied zwischen einem und zwei parallelen Workern in 8 GiB.
+    with _ohne_vbt_cache(vbt):
+        result = _execute_inner(vbt, strategy, strategy_id, data, config)
+    gc.collect()
+    return result
+
+
+@contextmanager
+def _ohne_vbt_cache(vbt):
+    """vectorbts Methoden-Cache für die Dauer eines Backtests ausschalten.
+
+    Der Cache memoisiert nur — die Zahlen sind mit und ohne identisch (getestet
+    in ``tests/test_sweep_speicher.py``). Wir rufen ``value()`` genau einmal auf;
+    gespart hätte er nichts, gekostet hat er jedes Zwischenergebnis bis zum GC.
+    """
+    caching = vbt.settings["caching"]
+    vorher = caching["enabled"]
+    caching["enabled"] = False
+    try:
+        yield
+    finally:
+        caching["enabled"] = vorher
+
+
+def _execute_inner(
+    vbt,
+    strategy: Strategy,
+    strategy_id: str,
+    data: MarketData,
+    config: BacktestConfig,
+) -> BacktestResult:
     close = close_prices(data)
     entries, exits = strategy.generate_signals(data)
     entries, exits = _lag_signals(entries, exits, config.execution_lag)
@@ -132,6 +179,10 @@ def _execute(
             freq=config.freq,
             cash_sharing=False,
         )
+    # Das Portfolio hält, was es braucht. Alles andere geht jetzt, nicht erst
+    # mit dem Return — siehe `_execute`.
+    start, end = _to_date(close.index[0]), _to_date(close.index[-1])
+    del entries, exits, fees, slippage, close
 
     annualization = _resolve_annualization(config, data)
 
@@ -139,6 +190,7 @@ def _execute(
     metrics = _compute_metrics(equity, annualization)
     trades = _trade_metrics(pf)
     turnover = _turnover_annual(pf, equity, annualization)
+    del pf
 
     return BacktestResult(
         strategy_id=strategy_id,
@@ -150,8 +202,8 @@ def _execute(
             "risk_free_note": "Sharpe gegen 0, Cash unverzinst",
         }),
         periods_per_year=annualization,
-        start=_to_date(close.index[0]),
-        end=_to_date(close.index[-1]),
+        start=start,
+        end=end,
         # `start`/`end` oben sind längst die tatsächlichen Grenzen — was fehlte,
         # war das **angeforderte** Fenster daneben. Ohne beides nebeneinander
         # kann ein Leser den Unterschied nicht bemerken (#307).

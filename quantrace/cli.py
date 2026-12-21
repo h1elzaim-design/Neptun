@@ -234,7 +234,11 @@ def backtest(
         params = _legacy_params(strategy, fast, slow, lookback, entry_z, exit_z)
     strategy_id, spec = _resolve_spec(strategy, graph_spec, universe, cfg, params)
     stempel = _herkunft(universe, cfg, md)
+    from quantrace import fortschritt
+
+    fortschritt.stufe("rechnen", total=1, einheit="Backtest")
     result = run_backtest(spec, md, _backtest_config(cost_model, capital_model, delisting_return))
+    fortschritt.stufe("bewerten")
     result = result.model_copy(update={"gerechnet_mit": stempel})
 
     # Attach regime-conditioned performance metrics while equity_curve is in memory.
@@ -1018,6 +1022,9 @@ _ERLAUBTES_PREFIX = ("python", "-m", "quantrace")
 #: Requests kostet.
 HEARTBEAT_SEKUNDEN = 300.0
 
+#: Wie oft `run-local` nachsieht, ob der Lauf einen neuen Stand geschrieben hat.
+FORTSCHRITT_SEKUNDEN = 15.0
+
 #: Wohin die drei Rechenbefehle ihr JSON schreiben — die Vorgaben von ``--out``.
 _AUSGABE_JE_BEFEHL: dict[str, str] = {
     "backtest": "backtests/results",
@@ -1124,15 +1131,38 @@ def run_local(
     # offene Verbindung so lange zu halten hat keinen Zweck. Stattdessen alle
     # `HEARTBEAT_SEKUNDEN` eine kurze Meldung — siehe unten, warum.
     gestartet = time.time()
-    prozess = subprocess.Popen(cmd, cwd=str(Path.cwd()))
+    # Der Stand des Laufs (Schritt, Kombination i von n, Restzeit) — die CLI
+    # schreibt ihn, dieses Kommando schickt ihn mit dem Lebenszeichen mit.
+    import tempfile
+
+    from quantrace import fortschritt
+
+    stand_datei = Path(tempfile.gettempdir()) / f"quantrace-fortschritt-local-{run_id[:64]}.json"
+    stand_datei.unlink(missing_ok=True)
+    prozess = subprocess.Popen(
+        cmd, cwd=str(Path.cwd()), env={**os.environ, fortschritt.ENV: str(stand_datei)}
+    )
     verwaist = False
+    # Nachgesehen wird alle `takt` Sekunden, gemeldet nur bei neuem Stand
+    # oder wenn das Lebenszeichen fällig ist (jede `je_puls`-te Runde).
+    takt = min(HEARTBEAT_SEKUNDEN, FORTSCHRITT_SEKUNDEN)
+    je_puls = max(1, round(HEARTBEAT_SEKUNDEN / takt))
+    runde = 0
+    gesendet = None
     while True:
         try:
-            rc = prozess.wait(timeout=HEARTBEAT_SEKUNDEN)
+            rc = prozess.wait(timeout=takt)
             break
         except subprocess.TimeoutExpired:
+            runde += 1
+            stand = fortschritt.lesen(stand_datei)
+            neu = stand is not None and stand.get("aktualisiert") != gesendet
+            if not neu and runde % je_puls:
+                continue
+            if stand is not None:
+                gesendet = stand.get("aktualisiert")
             with httpx.Client(timeout=30.0, follow_redirects=True) as client:
-                status = melden(client, status="running")
+                status = melden(client, status="running", progress=stand)
             if status == 409 and not verwaist:
                 # Der Run ist serverseitig settled — typisch: ein API-Neustart
                 # hat ihn beim Boot beerdigt. Der Lauf hier ist deshalb nicht
@@ -1144,6 +1174,8 @@ def run_local(
                     "weitergerechnet, das Ergebnis landet aber nur lokal und im "
                     "Vault — die Run-Zeile in der Webapp nimmt es nicht mehr an."
                 )
+
+    stand_datei.unlink(missing_ok=True)
 
     with httpx.Client(timeout=30.0, follow_redirects=True) as client:
         if rc == 0:

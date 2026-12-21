@@ -11,12 +11,14 @@ Beispiel:
 
 from __future__ import annotations
 
+import gc
 import itertools
 import logging
 import math
 import multiprocessing
 import os
-from concurrent.futures import ProcessPoolExecutor
+from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -24,6 +26,7 @@ from typing import Any, Literal
 import numpy as np
 from pydantic import BaseModel, Field
 
+from quantrace import fortschritt
 from quantrace.backtest_runner import _resolve_annualization, run_backtest
 from quantrace.herkunft import Herkunft
 from quantrace.models import (
@@ -381,11 +384,112 @@ def resolve_workers(n_grid: int, requested: int | None = None) -> int:
     return max(1, min(requested, n_grid))
 
 
+#: Spitzenspeicher eines Backtests, in Vielfachen **eines Kursfelds**
+#: (Bars × Papiere × 8 Byte). Gemessen am 2026-12-21 für `donchian_breakout`,
+#: 400 Papiere × 6.709 Bars, je Feld 20 MiB: 7,3 Felder nach dem Aufräumen in
+#: `backtest_runner._execute` (13,4 davor). Zehn lassen Luft für Strategien,
+#: die mehr Zwischenrahmen bauen (Ränge, rollierende Fenster über mehrere
+#: Felder) und für die Kostenmatrix von ``per_asset_class``. Dieselbe Zahl
+#: wie ``api/services/memory_budget.FELDER_JE_BACKTEST`` (dort kalibriert).
+FELDER_JE_BACKTEST = 10.5
+
+#: Was ein geforkter Worker über seinen Backtest hinaus belegt: Python,
+#: numba-Caches, die Seiten des Elternprozesses, die er berührt.
+WORKER_GRUNDLAST_MB = 200.0
+
+#: Davon wird nichts verplant — die Schätzung ist eine Schätzung.
+SPEICHER_RESERVE = 0.10
+
+
+def speicher_grenze_mb() -> float | None:
+    """Wie viel Speicher diesem Prozess zusteht, in MiB — oder ``None``.
+
+    Reihenfolge: ``QUANTRACE_MEMORY_LIMIT_MB`` (bewusst gesetzt), die
+    cgroup (v2, dann v1 — das Kontingent der Container App), zuletzt der
+    physische Speicher. Dieselbe Begründung wie bei `available_cpus`: die
+    Maschine unter dem Container ist grösser als der Container.
+    """
+    roh = os.environ.get("QUANTRACE_MEMORY_LIMIT_MB", "").strip()
+    if roh:
+        try:
+            return max(1.0, float(roh))
+        except ValueError:
+            log.warning("QUANTRACE_MEMORY_LIMIT_MB=%r ist keine Zahl — ignoriert.", roh)
+    for pfad in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            with open(pfad) as fh:
+                wert = fh.read().strip()
+        except OSError:
+            continue
+        if wert and wert != "max":
+            try:
+                zahl = int(wert)
+            except ValueError:
+                continue
+            # cgroup v1 meldet „unbegrenzt" als riesige Zahl.
+            if 0 < zahl < 1 << 60:
+                return zahl / 2**20
+    try:
+        with open("/proc/meminfo") as fh:
+            for zeile in fh:
+                if zeile.startswith("MemTotal:"):
+                    return int(zeile.split()[1]) / 1024
+    except OSError:
+        pass
+    return None
+
+
+def _rss_mb() -> float:
+    try:
+        with open("/proc/self/status") as fh:
+            for zeile in fh:
+                if zeile.startswith("VmRSS:"):
+                    return int(zeile.split()[1]) / 1024
+    except OSError:
+        pass
+    return 0.0
+
+
+def backtest_speicher_mb(data: MarketData) -> float:
+    """Geschätzter Spitzenspeicher **eines** Backtests auf ``data``, in MiB."""
+    frame = data.frame
+    n_symbole = len(frame.columns.get_level_values(0).unique()) if len(frame.columns) else 0
+    feld_mb = len(frame.index) * n_symbole * 8 / 2**20
+    return FELDER_JE_BACKTEST * feld_mb + WORKER_GRUNDLAST_MB
+
+
+def speicher_workers(data: MarketData, grenze_mb: float | None = None) -> int:
+    """Wie viele Backtests **gleichzeitig** in den Speicher passen.
+
+    Die Daten teilen sich alle Worker (fork, copy-on-write); jeder Worker
+    rechnet aber seinen eigenen Backtest, und dessen Zwischenrahmen
+    vervielfachen sich mit der Zahl der Worker. Bei 2.054 Papieren × 6.700
+    Bars ist ein Kursfeld 105 MiB gross und ein Backtest rund 1 GiB — vier
+    davon plus die Daten passen nicht in 8 GiB, zwei schon.
+
+    Nie unter 1: seriell passt per Definition, was der Lauf ohnehin braucht.
+    """
+    grenze = speicher_grenze_mb() if grenze_mb is None else grenze_mb
+    if grenze is None:
+        return 1 << 16
+    frei = grenze * (1 - SPEICHER_RESERVE) - _rss_mb()
+    je = backtest_speicher_mb(data)
+    n = int(frei // je) if je > 0 else 1 << 16
+    if n < 2:
+        log.info(
+            "  Speicher: %.0f MiB frei, ein Backtest braucht ~%.0f MiB — Grid läuft seriell.",
+            frei,
+            je,
+        )
+    return max(1, n)
+
+
 def _run_grid_serial(
     spec: StrategySpec,
     data: MarketData,
     config: BacktestConfig,
     grid: list[dict[str, Any]],
+    fertig: Callable[[], None] | None = None,
 ) -> tuple[list[SweepRun], int]:
     """Die ursprüngliche Schleife — auch der Fallback, wenn der Pool stirbt."""
     runs: list[SweepRun] = []
@@ -408,6 +512,8 @@ def _run_grid_serial(
         except Exception as exc:
             log.warning("  FAIL [%d/%d] %s: %s", i, total, run_id, exc)
             failed += 1
+        if fertig is not None:
+            fertig()
 
     return runs, failed
 
@@ -444,12 +550,22 @@ def _run_grid_parallel(
     config: BacktestConfig,
     grid: list[dict[str, Any]],
     workers: int,
+    fertig: Callable[[], None] | None = None,
 ) -> tuple[list[SweepRun], int]:
-    """Grid über einen Prozess-Pool. Fällt bei kaputtem Pool auf seriell zurück."""
+    """Grid über einen Prozess-Pool. Fällt bei kaputtem Pool auf seriell zurück.
+
+    Eingesammelt wird in **Fertigstellungs**-Reihenfolge (für die Anzeige:
+    „4 von 6 fertig"), einsortiert in **Grid**-Reihenfolge (für das Ergebnis,
+    siehe `_collect_ordered`). Das eine ändert am anderen nichts.
+    """
     total = len(grid)
     log.info("  Grid über %d Prozesse (%d Kombinationen)", workers, total)
 
     ctx = multiprocessing.get_context(_start_method())
+    outcomes: list[tuple[int, BacktestResult | None, str | None]] = []
+    if ctx.get_start_method() == "fork":
+        _aufwaermen(spec, data, config, grid[0])
+    _vor_dem_fork()
     try:
         with ProcessPoolExecutor(
             max_workers=workers,
@@ -457,15 +573,102 @@ def _run_grid_parallel(
             initializer=_worker_init,
             initargs=(spec, data, config),
         ) as pool:
-            outcomes = list(pool.map(_worker_run, list(enumerate(grid))))
+            offen = [pool.submit(_worker_run, item) for item in enumerate(grid)]
+            for future in as_completed(offen):
+                outcomes.append(future.result())
+                if fertig is not None:
+                    fertig()
     except Exception as exc:  # noqa: BLE001 — BrokenProcessPool und Verwandte
         # Ein gestorbener Pool (OOM-Kill, kaputter Fork) darf den Sweep nicht
         # kosten. Seriell ist langsam, aber es liefert ein Ergebnis — und die
         # Alternative wäre, eine Stunde Rechenzeit wegzuwerfen.
-        log.warning("Prozess-Pool gescheitert (%s) — Grid läuft seriell weiter.", exc)
-        return _run_grid_serial(spec, data, config, grid)
+        #
+        # Nur was noch fehlt, wird nachgerechnet: jede Kombination ist für sich
+        # deterministisch, ein fertiges Ergebnis aus dem Pool ist also dasselbe,
+        # das seriell herauskäme.
+        log.warning("Prozess-Pool gescheitert (%s) — Rest des Grids läuft seriell.", exc)
+        erledigt = {index for index, _r, _e in outcomes}
+        for index, params in enumerate(grid):
+            if index in erledigt:
+                continue
+            try:
+                run_spec = spec.model_copy(update={"params": {**spec.params, **params}})
+                outcomes.append((index, run_backtest(run_spec, data, config), None))
+            except Exception as err:  # noqa: BLE001 — wie die serielle Schleife
+                outcomes.append((index, None, str(err)))
+            if fertig is not None:
+                fertig()
 
+    # Wieder auftauen: der Rest des Laufs (Statistik, Speichern) soll
+    # aufräumen dürfen, was jetzt nicht mehr gebraucht wird.
+    auftauen = getattr(gc, "unfreeze", None)
+    if auftauen is not None:
+        auftauen()
     return _collect_ordered(grid, outcomes)
+
+
+def _malloc_trim() -> None:
+    """Freigegebenen Heap an das System zurückgeben (glibc), sonst nichts.
+
+    Nach dem Laden liegt im Heap viel Freigegebenes — das Long-Format der
+    Blöcke. glibc behält es für spätere Anfragen. Für einen Prozess allein
+    harmlos; vor einem ``fork`` zählt es aber in jedem Kind mit, sobald dort
+    eine Seite davon angefasst wird.
+    """
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):  # pragma: no cover — kein glibc
+        pass
+
+
+def _aufwaermen(
+    spec: StrategySpec, data: MarketData, config: BacktestConfig, params: dict[str, Any]
+) -> None:
+    """Ein winziger Backtest im Elternprozess, **bevor** geforkt wird.
+
+    vectorbt rechnet über numba; die erste Ausführung jeder Funktion lädt oder
+    kompiliert sie, gemessen rund 225 MiB und einige Sekunden. Ohne Vorlauf
+    zahlt das jedes Kind für sich — vier Worker, vier Mal. Nach dem Vorlauf
+    erben sie den fertigen Code über ``fork`` und teilen seine Seiten.
+
+    Das Ergebnis wird verworfen und berührt den Sweep nicht. Scheitert der
+    Vorlauf (zu wenig Bars für die Strategie, kaputte Kombination), ist das
+    kein Fehler: dann kompilieren die Kinder eben selbst, wie bisher.
+    """
+    try:
+        frame = data.frame
+        symbole = list(dict.fromkeys(frame.columns.get_level_values(0)))[:3]
+        zeilen = frame.index[: min(len(frame.index), 400)]
+        klein = frame.loc[zeilen, symbole]
+        tradable = data.tradable
+        if tradable is not None:
+            tradable = tradable.reindex(index=zeilen, columns=symbole)
+        mini = data.model_copy(
+            update={"frame": klein, "tradable": tradable, "symbols": symbole}
+        )
+        run_spec = spec.model_copy(update={"params": {**spec.params, **params}})
+        run_backtest(run_spec, mini, config)
+    except Exception as exc:  # noqa: BLE001 — ein Vorlauf, kein Ergebnis
+        log.debug("Vorlauf vor dem Fork übersprungen: %s", exc)
+
+
+def _vor_dem_fork() -> None:
+    """Den Elternprozess so hinlegen, dass die Kinder seine Seiten **teilen**.
+
+    ``gc.freeze`` ist dabei der wichtige Teil. Jeder Backtest endet mit
+    ``gc.collect()`` (siehe `backtest_runner._execute`), und der Collector
+    schreibt in den Kopf jedes Objekts, das er durchsieht. Unter ``fork``
+    heisst Schreiben Kopieren: ohne Einfrieren kopierte jedes Kind beim ersten
+    Collect jede Seite mit einem Python-Objekt des Elternprozesses. Eingefroren
+    sieht der Collector der Kinder sie gar nicht erst an.
+    """
+    gc.collect()
+    _malloc_trim()
+    freeze = getattr(gc, "freeze", None)
+    if freeze is not None:
+        freeze()
 
 
 def _run_id(params: dict[str, Any]) -> str:
@@ -509,6 +712,7 @@ def sweep(
     *,
     selection_stats: bool = True,
     max_workers: int | None = None,
+    fertig: Callable[[], None] | None = None,
 ) -> SweepResult:
     """Führt einen vollständigen Parameter-Sweep über spec.param_space durch.
 
@@ -524,7 +728,14 @@ def sweep(
         max_workers: Prozesse für das Grid. ``None`` = automatisch
             (``QUANTRACE_SWEEP_WORKERS`` oder Kernzahl), ``1`` = seriell.
             Das Ergebnis ist von dieser Zahl **unabhängig** — sie ändert nur,
-            wie lange es dauert.
+            wie lange es dauert. Gekappt wird zusätzlich am Speicher
+            (`speicher_workers`): jeder Worker rechnet seinen eigenen Backtest,
+            und mehr parallele Backtests als in den Speicher passen sind kein
+            Speedup, sondern ein OOM-Kill.
+        fertig: Wird nach jeder Kombination gerufen. ``None`` heisst: dieser
+            Sweep ist der Lauf, und er meldet seinen Fortschritt selbst
+            (`quantrace.fortschritt`). Ein Walk-Forward gibt hier seinen
+            eigenen Zähler mit, weil er über alle Folds zählt.
 
     Returns:
         SweepResult mit allen Runs, sortiert nach rank_by.
@@ -552,9 +763,22 @@ def sweep(
 
     workers = resolve_workers(total, max_workers)
     if workers > 1:
-        runs, failed = _run_grid_parallel(spec, data, config, grid, workers)
+        passt = speicher_workers(data)
+        if passt < workers:
+            log.info("  %d statt %d Prozesse — mehr passen nicht in den Speicher.", passt, workers)
+            workers = passt
+    if fertig is None:
+        fortschritt.stufe(
+            "rechnen", total=total, einheit="Kombinationen", parallel=workers
+        )
+        fertig = fortschritt.weiter
+    if workers > 1:
+        runs, failed = _run_grid_parallel(spec, data, config, grid, workers, fertig)
     else:
-        runs, failed = _run_grid_serial(spec, data, config, grid)
+        runs, failed = _run_grid_serial(spec, data, config, grid, fertig)
+
+    if selection_stats:
+        fortschritt.stufe("bewerten")
 
     # Sortieren
     reverse = rank_by not in _LOWER_IS_BETTER

@@ -278,7 +278,21 @@ def walk_forward(
     # persistierten gestitchten OOS-Pfad.
     stitched_oos_curves: list[pd.Series] = []
 
+    # Fortschritt über **alle** Folds: je Fold das Grid plus der eine
+    # OOS-Backtest. Der innere Sweep zählt in diesen Zähler hinein, statt
+    # je Fold von vorn zu beginnen.
+    from quantrace import fortschritt
+    from quantrace.sweep import _generate_param_grid
+
+    n_grid = len(_generate_param_grid(spec.param_space)) if spec.param_space else 1
+    fortschritt.stufe(
+        "rechnen", total=len(splits) * (n_grid + 1), einheit="Backtests"
+    )
+
     for i, (train_start, train_end, test_start, test_end) in enumerate(splits, 1):
+        fortschritt.stand(
+            (i - 1) * (n_grid + 1), detail=f"Fold {i} von {len(splits)}"
+        )
         log.info(
             "Fold %d/%d: Train %s..%s, Embargo %d, Test %s..%s",
             i,
@@ -310,6 +324,7 @@ def walk_forward(
             rank_by=rank_by,
             selection_stats=False,
             max_workers=max_workers,
+            fertig=fortschritt.weiter,
         )
 
         if not sweep_res.best_run:
@@ -325,6 +340,7 @@ def walk_forward(
         # im IS-Sweep gewählten Grid-Keys variieren.
         oos_spec = spec.model_copy(update={"params": {**spec.params, **chosen_params}})
         test_result = run_backtest(oos_spec, test_data, config=config)
+        fortschritt.stand(i * (n_grid + 1))
 
         if train_result.config != test_result.config or (
             resolved_config is not None and resolved_config != test_result.config
@@ -375,6 +391,8 @@ def walk_forward(
 
     if not folds:
         raise ValueError("Kein Fold konnte erfolgreich evaluiert werden.")
+
+    fortschritt.stufe("bewerten")
 
     # FDR über die *testbaren* OOS-Folds: kontrolliert, wie viele
     # "signifikante" Folds bei m Tests als Zufallstreffer erwartbar wären.

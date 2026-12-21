@@ -307,30 +307,47 @@ def _load_via_bulk(
         )
 
     rueckwaerts = {v: k for k, v in aufgeloest.items()}
-    long_df, info = bulk_read.read_instruments(
-        sorted(aufgeloest.values()), start, end, adjust=adjusted
-    )
-    if long_df.empty:
+    # **In Blöcken, nicht in einem Read** (siehe `bulk_read.DEFAULT_LESEBLOCK`).
+    # Was bleibt, ist je Papier ein schmaler OHLCV-Rahmen; das Long-Format
+    # eines Blocks ist weg, bevor der nächste gelesen wird.
+    from quantrace import fortschritt
+
+    instrumente = sorted(aufgeloest.values())
+    fortschritt.stufe("laden", total=len(instrumente), einheit="Papiere")
+    per_out: dict[str, pd.DataFrame] = {}
+    unadjustable: dict[str, str] = {}
+    gelesen = False
+    for _teil, long_df, info in bulk_read.read_instruments_blockweise(
+        instrumente,
+        start,
+        end,
+        adjust=adjusted,
+        nach_block=lambda fertig, _gesamt: fortschritt.stand(fertig),
+    ):
+        if long_df.empty:
+            continue
+        gelesen = True
+        if adjusted and not info.is_total_return:
+            raise RuntimeError(
+                f"{universe}: adjusted=True angefordert, aber die Reihen sind nicht "
+                f"adjustierbar — {info.warning()} "
+                "Entweder Splits/Dividenden für das Fenster laden oder adjusted=False "
+                "setzen und die Rohreihe bewusst verwenden."
+            )
+        unadjustable.update(info.unadjustable)
+        for instrument, teil in long_df.groupby("instrument"):
+            name = rueckwaerts.get(str(instrument), str(instrument))
+            f = teil.copy()
+            f["date"] = pd.to_datetime(f["date"])
+            f = f.set_index("date").sort_index()
+            per_out[name] = f[[c for c in _OHLCV if c in f.columns]]
+        del long_df
+
+    if not gelesen:
         raise RuntimeError(
             f"Schicht 2 kennt {len(aufgeloest)} Instrumente für {universe}, aber keine "
             "Kursdateien liegen. → python scripts/build_resolved.py --top 500"
         )
-
-    if adjusted and not info.is_total_return:
-        raise RuntimeError(
-            f"{universe}: adjusted=True angefordert, aber die Reihen sind nicht "
-            f"adjustierbar — {info.warning()} "
-            "Entweder Splits/Dividenden für das Fenster laden oder adjusted=False "
-            "setzen und die Rohreihe bewusst verwenden."
-        )
-
-    per_out: dict[str, pd.DataFrame] = {}
-    for instrument, teil in long_df.groupby("instrument"):
-        name = rueckwaerts.get(str(instrument), str(instrument))
-        f = teil.copy()
-        f["date"] = pd.to_datetime(f["date"])
-        f = f.set_index("date").sort_index()
-        per_out[name] = f[[c for c in _OHLCV if c in f.columns]]
 
     report = quality.check_universe(
         per_out, calendar=calendar, expected_start=start, expected_end=end
@@ -344,7 +361,7 @@ def _load_via_bulk(
     # Fenster nie gehandelt hat. Es ist das Gegenteil: es hat gehandelt, und
     # die Reihe ist unbrauchbar. Zurückübersetzt auf den Universumsnamen,
     # weil `unadjustable` auf Instrumente schlüsselt.
-    for instrument, grund in info.unadjustable.items():
+    for instrument, grund in unadjustable.items():
         unbrauchbar.setdefault(rueckwaerts.get(str(instrument), str(instrument)), grund)
     if unbrauchbar:
         for sym in unbrauchbar:
@@ -363,12 +380,23 @@ def _load_via_bulk(
         )
 
     combined = pd.concat(per_out, axis=1)
+    symbole = sorted(per_out)
+    # Die Einzelrahmen sind jetzt im breiten Rahmen aufgegangen; sie bis zum
+    # Ende der Funktion zu halten hiesse, ihn doppelt zu tragen.
+    per_out.clear()
     combined.columns.names = ["symbol", "field"]
-    combined = combined.sort_index().dropna(how="all")
+    # Sortieren und Leerzeilen-Streichen kopieren den ganzen Rahmen — auch
+    # dann, wenn es nichts zu tun gibt. Bei 2.054 Papieren × 6.700 Bars sind
+    # das je 550 MB. Das Ergebnis ist dasselbe, nur ohne die Kopie.
+    if not combined.index.is_monotonic_increasing:
+        combined = combined.sort_index()
+    leer = combined.isna().all(axis=1)
+    if bool(leer.any()):
+        combined = combined.loc[~leer.to_numpy()]
 
     md = MarketData(
         universe=universe,
-        symbols=sorted(per_out),
+        symbols=symbole,
         # Bis hierher stand die Lücke nur im Log (`log.warning` oben). Von dort
         # kam sie nie bis zum Ergebnis, und ein Backtest über 15 statt 16
         # Symbole sah aus wie einer über das ganze Universum (#307).

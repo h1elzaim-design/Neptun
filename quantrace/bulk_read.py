@@ -657,6 +657,119 @@ def read_instruments(
     return angewandt, info
 
 
+#: Instrumente je Lesevorgang, wenn ein ganzes Universum geladen wird.
+#:
+#: **Gemessen am 2026-12-21**, synthetischer Lake im Layout von Schicht 2,
+#: 400 Papiere × 6.709 Bars: der Rahmen am Ende ist 102 MiB gross, die Spitze
+#: beim Laden in **einem** Read lag bei 1.200 MiB. Das Long-Format aus DuckDB
+#: trägt je Zeile drei Python-Strings und ein ``date``-Objekt, und jeder
+#: Bereinigungsschritt (Nullbars, Fortschreibung, Adjustierung) baut davon
+#: eine Kopie. Zwölf Mal der Rahmen — für 2.054 Papiere über 2000–2026 sind
+#: das mehr als 6 GB, bevor ein einziger Backtest gerechnet hat.
+#:
+#: In Blöcken ist die Spitze ein Block plus der wachsende Rahmen. Jeder
+#: Schritt im Lesepfad ist je Instrument (gruppiert nach ``instrument``), das
+#: Ergebnis also dasselbe — geprüft in ``tests/test_sweep_speicher.py``.
+#:
+#: ``QUANTRACE_LOAD_BLOCK=0`` liest wie bisher alles auf einmal.
+DEFAULT_LESEBLOCK = 100
+
+#: Wie oft ein Block gelesen wird, bevor der Lauf aufgibt. Am 2026-12-21
+#: starb ein Sweep über 2.054 Papiere nach fünf Minuten an **einem**
+#: R2-Timeout (``IO Error: Timeout was reached``) — ein Read über alle Dateien
+#: hiess: ein hängender GET kostet alles. Ein Block ist klein genug, um ihn
+#: einfach noch einmal zu lesen.
+DEFAULT_LESEVERSUCHE = 3
+
+
+def leseblock() -> int:
+    """Blockgrösse aus ``QUANTRACE_LOAD_BLOCK`` — 0 heisst: ein Read."""
+    roh = os.environ.get("QUANTRACE_LOAD_BLOCK", "").strip()
+    if not roh:
+        return DEFAULT_LESEBLOCK
+    try:
+        return max(0, int(roh))
+    except ValueError:
+        log.warning("QUANTRACE_LOAD_BLOCK=%r ist keine Zahl — %d.", roh, DEFAULT_LESEBLOCK)
+        return DEFAULT_LESEBLOCK
+
+
+def _ist_voruebergehend(exc: BaseException) -> bool:
+    """Ein Netzfehler, den ein zweiter Versuch heilen kann?
+
+    Nur I/O: ein Schema- oder SQL-Fehler wird durch Wiederholen nicht besser,
+    und drei Versuche darauf verdreifachten nur die Wartezeit bis zur Meldung.
+    """
+    try:
+        import duckdb
+
+        duck = (duckdb.IOException, duckdb.HTTPException)
+    except (ImportError, AttributeError):  # pragma: no cover
+        duck = ()
+    return isinstance(exc, (*duck, OSError, TimeoutError))
+
+
+def read_instruments_blockweise(
+    instruments: list[str],
+    start: date,
+    end: date,
+    *,
+    adjust: bool = True,
+    block: int | None = None,
+    versuche: int = DEFAULT_LESEVERSUCHE,
+    warte_s: float | None = None,
+    nach_block=None,
+):
+    """``read_instruments`` in Blöcken — Spitzenspeicher je Block statt je Universum.
+
+    Liefert je Block ``(instrumente, frame, adjustment)``. Die Reihenfolge der
+    Instrumente bleibt die übergebene; wer sortiert übergibt, bekommt die
+    Gruppen in derselben Reihenfolge wie aus einem einzigen Read.
+
+    ``nach_block(fertig, gesamt)`` wird nach jedem Block gerufen — die
+    Fortschrittsanzeige zählt daran die Papiere.
+
+    Ein Block, der an einem Netzfehler scheitert, wird bis zu ``versuche`` Mal
+    gelesen; erst dann bricht der Lauf ab. ``letzte_befunde()`` enthält danach
+    die Befunde **aller** Blöcke, wie nach einem einzigen Read.
+    """
+    import time
+
+    n = len(instruments)
+    groesse = leseblock() if block is None else block
+    if groesse <= 0:
+        groesse = max(1, n)
+    if warte_s is None:
+        warte_s = float(os.environ.get("QUANTRACE_LOAD_RETRY_WAIT", "5"))
+    befunde: list[Befund] = []
+    for von in range(0, n, groesse):
+        teil = instruments[von : von + groesse]
+        for versuch in range(1, max(1, versuche) + 1):
+            # Leeren vor jedem Versuch: ein Block, der früh zurückkehrt (leer,
+            # roh), fasst die Liste nicht an — sonst zählte er die Befunde des
+            # vorigen Blocks ein zweites Mal.
+            _letzte_befunde.clear()
+            try:
+                frame, info = read_instruments(teil, start, end, adjust=adjust)
+                break
+            except Exception as exc:
+                if versuch >= versuche or not _ist_voruebergehend(exc):
+                    raise
+                pause = warte_s * versuch
+                log.warning(
+                    "Block %d–%d von %d: Lesefehler (%s) — Versuch %d von %d in %.0fs.",
+                    von + 1, von + len(teil), n, exc, versuch + 1, versuche, pause,
+                )
+                time.sleep(pause)
+        befunde.extend(_letzte_befunde)
+        yield teil, frame, info
+        del frame
+        if nach_block is not None:
+            nach_block(min(n, von + len(teil)), n)
+    _letzte_befunde.clear()
+    _letzte_befunde.extend(befunde)
+
+
 #: Die Befunde des letzten `_apply_actions`-Laufs. Bewusst ein Modulzustand
 #: und kein Rückgabewert: `read_instruments` hat einen festen Vertrag
 #: ``(frame, Adjustment)``, den ein Scan-Skript nicht ändern soll — und
@@ -962,4 +1075,4 @@ def _apply_actions(
     return frame, unadjustierbar
 
 
-__all__ = ["Adjustment", "read_instruments"]
+__all__ = ["Adjustment", "read_instruments", "read_instruments_blockweise"]
