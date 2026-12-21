@@ -1,7 +1,7 @@
 """Geht das überhaupt? — Machbarkeit gegen Engine und Datenstand, gerechnet.
 
 Die Frage, die vor jedem Spec steht und die bisher niemand gestellt hat. Ein
-Research-Agent, der eine Strategie auf Intraday-Bars vorschlägt, ist nicht
+Research-Agent, der eine Strategie auf Aktien-Intraday-Bars vorschlägt, ist nicht
 kreativ, sondern falsch informiert: EODHD-Intraday gibt im aktuellen Abo 403,
 und der Lake reicht heute bis ~2001. Wer das erst im Backtest merkt, hat die
 Idee schon ausformuliert, das Spec geschrieben und den Lauf gestartet.
@@ -74,6 +74,25 @@ def _lake_window() -> tuple[date | None, date | None, int]:
         return None, None, 0
 
 
+def _event_sources() -> dict[str, Any]:
+    """Was der Event-Lake (#355) sammelt — aus seiner Quellen-Registry gelesen.
+
+    ``quantrace/hub`` ist privat und fehlt im Public-Export; dann gibt es
+    schlicht keine Event-Quellen, und genau das ist die Antwort.
+    """
+    try:
+        from quantrace.hub import news_statistik
+        from quantrace.hub.events import quellen
+    except Exception:  # noqa: BLE001 — kein Hub in dieser Installation
+        return {}
+    alle = {q.name: q for q in quellen.ALLE}
+    return {
+        "kraken": alle.get("kraken"),
+        "kraken_paare": tuple(quellen.KRAKEN_PAARE),
+        "news": sorted(n for n in news_statistik.NACHRICHTEN_QUELLEN if n in alle),
+    }
+
+
 def data_kinds() -> list[DataKind]:
     """Was die Plattform an Daten hergibt — heute, nicht im Prinzip.
 
@@ -82,6 +101,9 @@ def data_kinds() -> list[DataKind]:
     die fehlt, führt zu »nicht machbar« statt zu einem stillen NaN.
     """
     first, last, n = _lake_window()
+    events = _event_sources()
+    kraken = events.get("kraken")
+    news_quellen = events.get("news") or []
 
     import os
 
@@ -128,15 +150,18 @@ def data_kinds() -> list[DataKind]:
             reason=(
                 "Als Regime-Feature erreichbar (`use_macro`), Default aus."
                 if os.environ.get("FRED_API_KEY")
-                else "FRED_API_KEY nicht gesetzt."
+                else "Braucht FRED_API_KEY — in dieser Umgebung nicht gesetzt."
             ),
             issue="#231",
         ),
         DataKind(
             key="intraday",
-            label="Intraday-Bars",
+            label="Aktien-Intraday-Bars",
             available=False,
-            reason="EODHD-Intraday gibt im aktuellen Abo HTTP 403. Keine zweite Quelle.",
+            reason=(
+                "Noch keine Quelle: EODHD-Intraday gibt im aktuellen Abo HTTP 403. "
+                "Krypto im Minutentakt siehe `crypto_quotes`."
+            ),
         ),
         DataKind(
             key="pit_index_membership",
@@ -151,22 +176,40 @@ def data_kinds() -> list[DataKind]:
         ),
         DataKind(
             key="crypto",
-            label="Crypto-Kurse",
+            label="Crypto-Tageskurse für Backtests",
             available=False,
             reason=(
-                "Am 2026-08-13 mit Tiingo entfernt; EODHDs Bulk führt keine "
-                "Crypto-Paare. Der `crypto_24_7`-Kalender existiert weiter."
+                "Kein Backtest-Pfad: EODHDs Bulk führt keine Crypto-Paare, Tiingo "
+                "ist seit 2026-08-13 raus. Live-Quotes sammelt der Event-Lake, "
+                "siehe `crypto_quotes`."
             ),
         ),
         DataKind(
-            key="news",
-            label="News / Sentiment",
-            available=os.environ.get("NEWS_PROVIDER", "off").strip().lower() != "off",
+            key="crypto_quotes",
+            label="Krypto-Quotes im Minutentakt (Bid/Ask)",
+            available=kraken is not None,
             reason=(
-                f"NEWS_PROVIDER={os.environ.get('NEWS_PROVIDER', 'off')}. "
-                "Kein Backtest-Feature — nicht historisch vollständig."
+                f"Event-Lake-Quelle `kraken`, alle {kraken.takt_s} s, "
+                f"{len(events['kraken_paare'])} Paare ({', '.join(events['kraken_paare'][:4])} …). "
+                "Historie erst ab Sammelbeginn; kein Graph-Knoten, also noch kein "
+                "Builder-Backtest darauf."
+                if kraken is not None
+                else "Event-Lake (quantrace/hub) ist in dieser Installation nicht vorhanden."
             ),
-            issue="#181",
+            issue="#355",
+        ),
+        DataKind(
+            key="news",
+            label="News / Events (Event-Lake)",
+            available=bool(news_quellen),
+            reason=(
+                f"Event-Lake sammelt {', '.join(news_quellen)}; ausgewertet über "
+                "/api/news/statistik. Kein Graph-Knoten — als Kontext und für "
+                "Event-Studien, nicht als Builder-Feature."
+                if news_quellen
+                else "Event-Lake (quantrace/hub) ist in dieser Installation nicht vorhanden."
+            ),
+            issue="#355",
         ),
         DataKind(
             key="short_interest",
