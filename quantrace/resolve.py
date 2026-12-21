@@ -1640,6 +1640,21 @@ def codes_mit_eindeutiger_identitaet(*, manifest: pd.DataFrame | None = None) ->
     return frozenset(je_code[je_code == 1].index)
 
 
+def letzter_kurstag_je_code(*, manifest: pd.DataFrame | None = None) -> dict[str, date]:
+    """Letzter Kurstag je Ticker laut Karte, über alle Segmente (#402).
+
+    Für ``ScreenCriteria.series_last``: welcher Code einer Doppelgruppe zum
+    Stichtag der gehandelte war. Nach einer Umbenennung endet der alte Code
+    (ANTM 2022), der neue läuft weiter (ELV) — trägt aber in Schicht 1 die
+    Historie des alten rückwirkend mit.
+    """
+    df = read_manifest() if manifest is None else manifest
+    if df.empty:
+        return {}
+    letzte = pd.to_datetime(df["last"]).groupby(df["code"].astype(str).str.upper()).max()
+    return {str(c): t.date() for c, t in letzte.items()}
+
+
 #: Wer gerade materialisiert. Verhindert, dass zwei Laeufe dieselben
 #: Instrument-Partitionen schreiben.
 MATERIALISE_LOCK_PATH = f"{RESOLVED_PREFIX}/_materialise.lock.json"

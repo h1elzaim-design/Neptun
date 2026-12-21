@@ -57,6 +57,7 @@ from __future__ import annotations
 import logging
 import re
 from calendar import monthrange
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import TYPE_CHECKING
@@ -131,6 +132,43 @@ MIN_CROSS_SECTION_FOR_SHARE = 100
 #: derselben Rechnung (``bulk_read.dollar_volume``), die ``_aggregat`` unten in
 #: SQL spiegelt. Zwei Zahlenliterale wären zwei Wahrheiten.
 _EODHD_NULL_PRICE_SENTINEL = EODHD_NULL_PRICE_SENTINEL
+
+#: Doppelte Zeitreihen (#402): an so vielen Fenstertagen müssen zwei Codes
+#: mindestens gleich sein, und …
+DUPLICATE_MIN_DAYS = 20
+#: … so viel der **kürzeren** der beiden Reihen. Der Nenner ist die kürzere
+#: Reihe und nicht die gemeinsame Strecke — strenger, weil die gemeinsame
+#: Strecke nie länger ist als die kürzere Reihe.
+DUPLICATE_MIN_SHARE = 0.9
+#: „Gleich" an einem Tag heisst: derselbe Schlusskurs auf den Cent, **oder**
+#: dieselbe Stückzahl bis auf ``DUPLICATE_VOLUME_TOLERANCE`` bei einem Kurs
+#: (roh oder adjustiert) bis auf ``DUPLICATE_PRICE_TOLERANCE``.
+#:
+#: **Warum zwei Wege.** Die Zeilen nach einer Umbenennung sind fast, aber
+#: nicht ganz gleich. Meist stimmt der Kurs auf den Cent, der Umsatz nicht
+#: (HRS/LHX bis 2008 um ~5 %, BLL/BALL um ~25 %). Manchmal ist es umgekehrt:
+#: YHOO/AABA tragen bis 2002 denselben Umsatz bei halbem Kurs (ein Code ist
+#: dort split-adjustiert), ANTM/ELV 2005 denselben Umsatz bei Cent-Abweichungen.
+#:
+#: **Warum keine weichere Kursgrenze.** Kurs ±0,5 % bei Umsatz ±10 % trifft
+#: Gattungen mit fast gleichem Kurs (GOOG/GOOGL 2023: 0,4 % Abstand bei
+#: ähnlichem Umsatz). Gemessen am Lake (2026-12-21) über 19 Gattungspaare
+#: (GOOG/GOOGL ab 2014, BRK-A/B, FOX/FOXA, NWS/NWSA, LEN/LEN-B, BF-A/B,
+#: UA/UAA, DISCA/K, LBTYA/K, Z/ZG, …): mit dieser Regel erreicht **keines**
+#: in irgendeinem Fenster 90 %, während die Umbenennungen es meist tun
+#: (CBG/CBRE 27/27 Fenster, HRS/LHX 32/32, WAG/WBA 23/23, ANTM/ELV 41/42).
+DUPLICATE_PRICE_TOLERANCE = 0.01
+DUPLICATE_VOLUME_TOLERANCE = 0.001
+#: Dritter Weg, skaleninvariant: an Tagen, an denen sich beide Kurse bewegen,
+#: ändert sich das Umsatzverhältnis zum Vor- oder Folgetag um höchstens 1 % —
+#: oder das Kursverhältnis um höchstens 0,1 % bei Umsatzverhältnis ±5 %.
+#: Gemessen (2026-12-22) je Rebalance-Fenster: die 19 Gattungspaare erreichen
+#: höchstens 33 % solcher Tage (BRK-A/B; GOOG/GOOGL ab der Teilung 2014
+#: eingeschlossen), YHOO/AABA (36/36 Fenster) und BK/BNY (54/54) mindestens
+#: 90 %.
+DUPLICATE_RATIO_TOLERANCE = 0.01
+DUPLICATE_RATIO_PRICE_TOLERANCE = 0.001
+DUPLICATE_RATIO_VOLUME_LOOSE = 0.05
 
 
 class ScreenError(ValueError):
@@ -217,6 +255,32 @@ class ScreenCriteria:
     #:    Screen zum 2020 rechnet mit dessen Kursen und trägt den Namen der
     #:    toten Firma. Dieselbe Falle wie BBBY (ADR-013), eine Ebene höher.
     max_volume_share: float | None = MAX_VOLUME_SHARE
+    #: **v3 (#402): eine Zeitreihe zählt nur einmal.** Nach einer Umbenennung
+    #: stehen alter und neuer Code in Schicht 1 mit identischen Zeilen
+    #: nebeneinander, und ohne diese Stufe wählt der Screen dieselbe Firma
+    #: zweimal (ANTM + ELV in 41 Perioden von ``us_top500_liquid_v2``).
+    #: Aus jeder Gruppe gleicher Reihen bleibt ein Code, **vor** dem Rang —
+    #: der freie Platz geht an den nächstliquiden Titel.
+    #:
+    #: Erkannt wird über die Kurszeilen, nicht über die Identität: die Karte
+    #: (Schicht 2) segmentiert je Code und kennt keine Verbindung zwischen
+    #: zwei Codes, und im Katalog fehlt dem alten Code meist die ISIN (ANTM,
+    #: WAG, ERTS, KRFT, ISIS: alle ``NULL``). Deshalb die strenge Form, siehe
+    #: ``DUPLICATE_MIN_SHARE``. Aus ``False`` folgt exakt das Verhalten von v2.
+    dedupe_series: bool = False
+    #: Letzter Kurstag je Code laut Karte — nur für ``dedupe_series``, und dort
+    #: nur für die Frage, **welcher** Name einer Doppelgruppe bleibt. Behalten
+    #: wird der Code, dessen Reihe am **längsten weiterläuft** (ELV statt
+    #: ANTM). Die **Auswahl** hängt davon nicht ab, die Kurse beider Codes
+    #: sind gleich; es ist eine Namenswahl, kein Blick in die Zukunft der
+    #: Auswahl. Ohne Angabe gewinnt der alphabetisch erste Code.
+    series_last: Mapping[str, date] | None = field(default=None, compare=False, repr=False)
+    #: **v3 (#401): ein gültiger Kurs in den letzten N Sessions vor dem
+    #: Stichtag.** ``min_coverage`` zählt nur Tage im Fenster und liess
+    #: Papiere durch, deren letzter Handelstag 1–14 Sessions vor dem Stichtag
+    #: lag (AMMD, AOL, BLD, …). In ihrer Periode waren sie nicht mehr
+    #: kaufbar. ``None`` schaltet die Prüfung ab (Verhalten von v2).
+    max_stale_sessions: int | None = None
 
     def __post_init__(self) -> None:
         if self.lookback_days < 1:
@@ -240,10 +304,15 @@ class ScreenCriteria:
             raise ScreenError("top_n muss mindestens 1 sein, oder None für alle.")
         if self.rank_from < 1:
             raise ScreenError("rank_from ist ein Rang und beginnt bei 1, nicht bei 0.")
+        if self.max_stale_sessions is not None and self.max_stale_sessions < 1:
+            raise ScreenError(
+                "max_stale_sessions muss mindestens 1 sein (1 = Kurs am letzten "
+                "Querschnitt vor dem Stichtag), oder None für keine Prüfung."
+            )
 
     def as_dict(self) -> dict[str, object]:
         """Die Regel als YAML-fähige Abbildung — die Reproduzierbarkeitszusage."""
-        return {
+        regel: dict[str, object] = {
             "as_of": self.as_of.isoformat(),
             "lookback_days": self.lookback_days,
             "min_dollar_volume": float(self.min_dollar_volume),
@@ -256,6 +325,13 @@ class ScreenCriteria:
             # die Tatsache, dass gefiltert wurde, nicht ihr Inhalt.
             "catalog_filtered": self.allowed_codes is not None,
         }
+        # Nur wenn gesetzt: die Regel von v2 muss byte-gleich bleiben, und
+        # ihre YAML kennt diese Schlüssel nicht.
+        if self.dedupe_series:
+            regel["dedupe_series"] = True
+        if self.max_stale_sessions is not None:
+            regel["max_stale_sessions"] = self.max_stale_sessions
+        return regel
 
 
 @dataclass(frozen=True)
@@ -321,6 +397,11 @@ class ScreenResult:
     survivorship: Survivorship = field(
         default_factory=lambda: Survivorship(0, 0, None)
     )
+    #: Doppelte Reihen, die gestrichen wurden: ``(behalten, gestrichen)`` je
+    #: Paar. Leer, solange ``dedupe_series`` aus ist.
+    duplicates: tuple[tuple[str, str], ...] = ()
+    #: Papiere ohne Kurs in den letzten ``max_stale_sessions`` Sessions.
+    stale: tuple[str, ...] = ()
 
     @property
     def symbols(self) -> list[str]:
@@ -417,7 +498,7 @@ def _aggregat(tage: list[date]) -> pd.DataFrame:
     """
     if not tage:
         return pd.DataFrame(
-            columns=["code", "exchange", "n_days", "dollar_volume", "last_close"]
+            columns=["code", "exchange", "n_days", "dollar_volume", "last_close", "last_date"]
         )
 
     pfade = [
@@ -436,7 +517,10 @@ def _aggregat(tage: list[date]) -> pd.DataFrame:
             COUNT(*)                            AS n_days,
             median(least(close * volume,
                          adjusted_close * volume)) AS dollar_volume,
-            arg_max(close, date)                AS last_close
+            arg_max(close, date)                AS last_close,
+            -- Für `max_stale_sessions` (v3). Dieselbe Gültigkeit wie oben:
+            -- ein Tag mit Sentinel-Kurs ist kein Handelstag.
+            max(date)                           AS last_date
         FROM read_parquet([{platzhalter}], union_by_name=true)
         WHERE close IS NOT NULL AND volume IS NOT NULL AND close > 0
           AND adjusted_close IS NOT NULL AND adjusted_close > 0
@@ -454,6 +538,227 @@ def _aggregat(tage: list[date]) -> pd.DataFrame:
         ) from exc
     finally:
         con.close()
+
+
+def _gleiche_zeilen(tage: list[date], codes: list[str]) -> pd.DataFrame:
+    """Je Code-Paar: an wie vielen Fenstertagen sind die Zeilen gleich?
+
+    „Gleich" im Sinn von ``DUPLICATE_PRICE_TOLERANCE`` und
+    ``DUPLICATE_VOLUME_TOLERANCE``. Gelesen wird dieselbe Menge gültiger
+    Zeilen wie in ``_aggregat``, damit ``n_days`` dort der passende Nenner
+    ist. Nur die übergebenen Codes nehmen teil (die zulässigen nach allen
+    Filtern), das sind ~1.500 Codes × 60 Tage ≈ 90.000 Zeilen.
+
+    **Zwei Schritte, damit der Vergleich klein bleibt.** Jedes Paar an jedem
+    Tag zu vergleichen wären rund 70 Mio. Zeilenpaare; als SQL-Join lief das
+    am 2026-12-21 in DuckDBs Speichergrenze. Zuerst deshalb Kandidaten über
+    Gleichheit — gleicher Tag und gleicher Kurs auf den Cent oder gleiche
+    Stückzahl auf Tausend gerundet —, dann die genaue Prüfung nur für Paare
+    mit mindestens ``DUPLICATE_MIN_DAYS`` Treffern.
+    """
+    leer = pd.DataFrame(columns=["a", "b", "gleich"])
+    if not tage or len(codes) < 2:
+        return leer
+    pfade = [
+        storage.cache_path(f"{US_EQUITY_PREFIX}/date={t.isoformat()}/*.parquet")
+        for t in tage
+    ]
+    platzhalter = ",".join(["?"] * len(pfade))
+    sql = f"""
+        SELECT code, date, close, adjusted_close, volume
+        FROM read_parquet([{platzhalter}], union_by_name=true)
+        WHERE close IS NOT NULL AND volume IS NOT NULL AND close > 0
+          AND adjusted_close IS NOT NULL AND adjusted_close > 0
+          AND close != ? AND adjusted_close != ?
+    """
+    con = storage._duckdb_conn()
+    try:
+        z = con.execute(
+            sql, [*pfade, _EODHD_NULL_PRICE_SENTINEL, _EODHD_NULL_PRICE_SENTINEL]
+        ).df()
+    except Exception as exc:
+        raise ScreenError(
+            f"Doppelte Reihen für {tage[0]}..{tage[-1]} nicht prüfbar: {exc}"
+        ) from exc
+    finally:
+        con.close()
+
+    z = z[z["code"].astype(str).isin(set(codes))].copy()
+    z["code"] = z["code"].astype(str)
+    z = z.sort_values(["code", "date"])
+    z["k_close"] = z["close"].round(2)
+    z["k_vol"] = z["volume"].round(-3)
+    # Skaleninvariant: die Tagesrendite auf 0,1 %. Zwei Codes mit konstantem
+    # Kursfaktor (YHOO/AABA 2000: 0,25) haben dieselben Renditen; feiner
+    # gerundet trennt sie der halbe Cent des halbierten Kurses.
+    z["k_ret"] = (z["close"] / z.groupby("code")["close"].shift() - 1).round(3)
+
+    treffer = []
+    for schluessel in ("k_close", "k_vol", "k_ret"):
+        teil = z[["code", "date", schluessel]]
+        if schluessel != "k_close":
+            # Null ist kein Merkmal: viele Papiere haben Tage ohne Bewegung.
+            teil = teil[teil[schluessel].notna() & (teil[schluessel] != 0)]
+        m = teil.merge(teil, on=["date", schluessel], suffixes=("_a", "_b"))
+        treffer.append(m.loc[m["code_a"] < m["code_b"], ["code_a", "code_b"]])
+    alle = pd.concat(treffer, ignore_index=True)
+    if alle.empty:
+        return leer
+    zahl = alle.value_counts()
+    kandidaten = zahl[zahl >= DUPLICATE_MIN_DAYS].reset_index()[["code_a", "code_b"]]
+    if kandidaten.empty:
+        return leer
+
+    werte = z[["code", "date", "close", "adjusted_close", "volume"]]
+    x = kandidaten.merge(werte.rename(columns={"code": "code_a"}), on="code_a")
+    xy = x.merge(
+        werte.rename(
+            columns={
+                "code": "code_b",
+                "close": "close_b",
+                "adjusted_close": "adjusted_close_b",
+                "volume": "volume_b",
+            }
+        ),
+        on=["code_b", "date"],
+    )
+
+    def nah(u: pd.Series, v: pd.Series, tol: float) -> pd.Series:
+        return (u - v).abs() <= tol * pd.concat([u, v], axis=1).max(axis=1)
+
+    gleich = (xy["close"].round(2) == xy["close_b"].round(2)) | (
+        nah(xy["volume"], xy["volume_b"], DUPLICATE_VOLUME_TOLERANCE)
+        & (
+            nah(xy["close"], xy["close_b"], DUPLICATE_PRICE_TOLERANCE)
+            | nah(xy["adjusted_close"], xy["adjusted_close_b"], DUPLICATE_PRICE_TOLERANCE)
+        )
+    )
+
+    # Dritter Weg (#404, Review), skaleninvariant: das Umsatzverhältnis der
+    # beiden Codes bleibt von Tag zu Tag stabil, an Tagen mit Kursbewegung.
+    # Fängt konstante Faktoren, die keine absolute Regel sieht: YHOO/AABA
+    # 2000–2003 (Kurs ×0,25 bzw. ×0,5, Umsatz gleich), BK/BNY 2002–2003
+    # (Umsatz ×1,055), GOOG/GOOGL vor der Gattungsteilung 2014 (bis dahin
+    # dieselbe Reihe). Gattungen bleiben getrennt, weil ihre Umsätze
+    # unabhängig laufen.
+    #
+    # Verglichen wird mit dem Vor- **oder** dem Folgetag: ein Split im Fenster
+    # kostet dann keinen Tag, ein einzelner Ausreisser einen statt zwei.
+    # Das Kursverhältnis wird bewusst **nicht** verlangt — BK/BNY trägt
+    # 2002–2003 an jedem vierten Tag einen abweichenden Schlusskurs bei
+    # gleichem Umsatz, und mit Kursbedingung käme das Paar nur auf 77–83 %.
+    xy = xy.sort_values(["code_a", "code_b", "date"])
+    paar = [xy["code_a"], xy["code_b"]]
+
+    def ruhig(q: pd.Series, tol: float) -> pd.Series:
+        vor = (q / q.groupby(paar).shift(1) - 1).abs() <= tol
+        nach = (q / q.groupby(paar).shift(-1) - 1).abs() <= tol
+        return vor | nach
+
+    q_umsatz = xy["volume"] / xy["volume_b"].where(xy["volume_b"] > 0)
+    q_kurs = xy["close"] / xy["close_b"]
+    # Zwei stillstehende Reihen hätten trivial ein stabiles Verhältnis.
+    bewegt = (xy["close"] != xy["close"].groupby(paar).shift()) & (
+        xy["close_b"] != xy["close_b"].groupby(paar).shift()
+    )
+    stabil = bewegt & (
+        ruhig(q_umsatz, DUPLICATE_RATIO_TOLERANCE)
+        # YHOO/AABA 2002: Kursverhältnis exakt 0,5, Umsatz schwankt um 2–4 %.
+        | (
+            ruhig(q_kurs, DUPLICATE_RATIO_PRICE_TOLERANCE)
+            & ruhig(q_umsatz, DUPLICATE_RATIO_VOLUME_LOOSE)
+        )
+    )
+
+    # Je Tag zählt, ob einer der Wege trifft.
+    out = (
+        xy.assign(gleich=(gleich | stabil).astype(int))
+        .groupby(["code_a", "code_b"], as_index=False)["gleich"]
+        .sum()
+        .rename(columns={"code_a": "a", "code_b": "b"})
+    )
+    return out[["a", "b", "gleich"]]
+
+
+def _doppelte_streichen(
+    agg: pd.DataFrame,
+    tage: list[date],
+    series_last: Mapping[str, date] | None,
+) -> tuple[pd.DataFrame, list[tuple[str, str]]]:
+    """Aus jeder Gruppe gleicher Reihen einen Code behalten (#402).
+
+    Gruppen statt Paare: drei Codes auf derselben Reihe sind zwei Paare mit
+    einem gemeinsamen Glied, und es darf trotzdem nur einer bleiben.
+    Behalten wird der Code, dessen Reihe laut Karte am **längsten
+    weiterläuft**. Der jüngere Code trägt die Historie des älteren rückwirkend
+    mit (ELV ab 2000, obwohl Anthem erst 2022 umbenannt wurde), die Kurse im
+    Fenster sind also dieselben.
+
+    **Warum nicht der damals gehandelte Code.** Die erste Fassung behielt den
+    früher endenden (ANTM). Fällt die Umbenennung in die Periode, endet dessen
+    Reihe mitten in der Mitgliedschaft, und der Backtest bucht dort ein
+    Delisting mit Abschlag (``BacktestConfig.delisting_return``, #401) — für
+    eine Firma, die nur ihr Kürzel gewechselt hat. Gemessen an v3: 29 solche
+    Fälle. Endet keiner der Codes (echtes Delisting), endet auch der behaltene
+    zur selben Zeit, und der Abschlag bleibt, wo er hingehört.
+    """
+    codes = [str(c) for c in agg["code"]]
+    paare = _gleiche_zeilen(tage, codes)
+    if paare.empty:
+        return agg, []
+    tage_je_code = dict(zip(agg["code"].astype(str), agg["n_days"].astype(int), strict=True))
+
+    eltern: dict[str, str] = {}
+
+    def wurzel(c: str) -> str:
+        while eltern.get(c, c) != c:
+            c = eltern[c]
+        return c
+
+    for a, b, gleich in paare.itertuples(index=False):
+        kuerzer = min(tage_je_code.get(a, 0), tage_je_code.get(b, 0))
+        if gleich < DUPLICATE_MIN_DAYS or kuerzer == 0:
+            continue
+        if gleich / kuerzer < DUPLICATE_MIN_SHARE:
+            continue
+        ra, rb = wurzel(str(a)), wurzel(str(b))
+        if ra != rb:
+            eltern[max(ra, rb)] = min(ra, rb)
+
+    gruppen: dict[str, list[str]] = {}
+    for c in eltern:
+        gruppen.setdefault(wurzel(c), []).append(c)
+    for w in list(gruppen):
+        gruppen[w] = sorted({w, *gruppen[w]})
+
+    ende = series_last or {}
+    gestrichen: list[tuple[str, str]] = []
+    raus: set[str] = set()
+    dv = dict(zip(agg["code"].astype(str), agg["dollar_volume"].astype(float), strict=True))
+    rang_dv: dict[str, float] = {}
+    for glieder in gruppen.values():
+        # Spätestes Ende gewinnt; ohne Kartenende zählt ein Code als der
+        # kürzeste (kein Beleg, dass er weiterläuft). Bei Gleichstand das
+        # Alphabet.
+        behalten = min(
+            glieder, key=lambda c: (-(ende.get(c) or date.min).toordinal(), c)
+        )
+        # Die Reihe rankt mit dem höchsten Dollarvolumen ihrer Codes, nicht
+        # mit dem des behaltenen: die Codes unterscheiden sich nur im
+        # adjustierten Kurs, und sonst hinge die Auswahl am Rand der 500 an
+        # der Namenswahl. So behält die Reihe den Platz, den sie in v2 schon
+        # hatte, und nur ihr zweiter Platz wird frei.
+        rang_dv[behalten] = max(dv[c] for c in glieder)
+        for c in glieder:
+            if c != behalten:
+                gestrichen.append((behalten, c))
+                raus.add(c)
+    if not raus:
+        return agg, []
+    agg = agg[~agg["code"].astype(str).isin(raus)].copy()
+    neu = agg["code"].astype(str).map(rang_dv)
+    agg["dollar_volume"] = neu.fillna(agg["dollar_volume"])
+    return agg, sorted(gestrichen)
 
 
 def _survivorship(
@@ -624,6 +929,27 @@ def screen(
         agg = agg[agg["code"].astype(str).str.upper().isin(criteria.allowed_codes)]
         trichter["nicht im Katalog (Börse/Währung/Art)"] = vorher - len(agg)
 
+    # --- v3: zwei Stufen, beide aus und damit wirkungslos in v2 -------------
+    # Beide **vor** dem Rang, aus demselben Grund wie der Katalogfilter: die
+    # Plätze gehören an die nächstliquiden zulässigen Papiere.
+    veraltet: list[str] = []
+    if criteria.max_stale_sessions is not None:
+        # Sessions sind die Querschnitte im Lake, nicht der Börsenkalender:
+        # gegen die Partitionen wird auch das Fenster gebildet.
+        grenze_tag = tage[-min(criteria.max_stale_sessions, len(tage))]
+        letzter = pd.to_datetime(agg["last_date"]).dt.date
+        frisch = letzter >= grenze_tag
+        veraltet = sorted(str(c) for c in agg.loc[~frisch, "code"])
+        agg = agg[frisch]
+        trichter[
+            f"kein Kurs in den letzten {criteria.max_stale_sessions} Sessions"
+        ] = len(veraltet)
+
+    doppelt: list[tuple[str, str]] = []
+    if criteria.dedupe_series:
+        agg, doppelt = _doppelte_streichen(agg, tage, criteria.series_last)
+        trichter["doppelte Zeitreihe (Umbenennung)"] = len(doppelt)
+
     agg = agg.sort_values("dollar_volume", ascending=False).reset_index(drop=True)
     trichter["zulässig"] = len(agg)
 
@@ -657,6 +983,8 @@ def screen(
         rows=agg,
         funnel=trichter,
         survivorship=beleg,
+        duplicates=tuple(doppelt),
+        stale=tuple(veraltet),
     )
 
 # ---------------------------------------------------------------------------
@@ -753,6 +1081,9 @@ class ReconstitutionPeriod:
     #: die erste Rückfrage, und ein zweiter Screen-Lauf für die Antwort wäre
     #: derselbe Lauf ein zweites Mal.
     funnel: dict[str, int] = field(default_factory=dict)
+    #: Wie ``ScreenResult.duplicates`` / ``.stale`` — leer in v2.
+    duplicates: tuple[tuple[str, str], ...] = ()
+    stale: tuple[str, ...] = ()
 
     @property
     def n_symbols(self) -> int:
@@ -980,6 +1311,8 @@ def reconstitute(
                 window_end=res.window_end,
                 is_first=i == 0,
                 funnel=dict(res.funnel),
+                duplicates=res.duplicates,
+                stale=res.stale,
             )
         )
         vorher = jetzt
