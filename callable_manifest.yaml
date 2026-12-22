@@ -64,7 +64,7 @@ denied:
   - list_hypotheses
   - list_evaluations
   - read_vault_note
-  - list_workspaces
+  - list_projects
   - get_current_regime        # liest die Vault-Note, nicht zu verwechseln mit
                               # detect_regime, das rechnet
 
@@ -80,7 +80,6 @@ denied:
   - create_hypothesis
   - generate_spec
   - generate_graph_strategy
-  - write_workspace_iteration
   - start_backtest            # rechnet zusätzlich auf unserer Hardware
 
   # Klasse ② — Orakel. Heute nimmt es einen Slug aus dem Vault, ist also noch

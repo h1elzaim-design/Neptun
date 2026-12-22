@@ -76,7 +76,7 @@ class TestWasNichtGeht:
 
     @pytest.mark.parametrize(
         "name",
-        ["read_vault_note", "get_candles", "run_evaluation", "start_backtest", "list_workspaces"],
+        ["read_vault_note", "get_candles", "run_evaluation", "start_backtest", "list_projects"],
     )
     def test_die_teuren_faelle_namentlich(self, name):
         """Fünf, die einzeln benannt gehören — je einer je Leckklasse.
