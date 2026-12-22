@@ -5,10 +5,15 @@
 # targets you actually use to judge strategies are part of your private research
 # edge — keep your real ones in your own private config, not in a public repo.
 #
-# Schema consumed by quantrace/evaluation.py:
-#   score_weights : relative weight of each of the six score dimensions
+# Schema:
+#   holdout       : first day of the locked test window (quantrace/pruefzeitraum.py).
+#                   Runs with `--purpose research` must end before it.
+#   score_weights : relative weight of each score dimension
 #   targets       : reference points used to normalize each dimension
 #   guardrails    : hard pass/fail thresholds
+
+holdout:
+  start: 2022-01-01
 
 score_weights:
   performance: 0.25

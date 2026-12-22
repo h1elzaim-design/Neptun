@@ -38,12 +38,19 @@ import json
 from collections.abc import Callable
 from typing import Any
 
+from quantrace.vault_layout import coerce_purpose
+
 #: Präfix, mit dem eine Graph-Spec aus dem Vault statt einer Registry-Strategie
 #: adressiert wird — z.B. "graph:my_breakout" (#188).
 GRAPH_PREFIX = "graph:"
 
 #: Strategien ohne Parameter. Ein Sweep über ein leeres Grid ist kein Sweep.
 PARAMLESS_STRATEGIES: frozenset[str] = frozenset({"buy_and_hold"})
+
+#: Steuer-Schlüssel in ``params``, der einen Lauf zur Schlussprüfung macht. Sein
+#: Wert ist die Run-ID. Gesetzt wird er nur in ``api.services.pipeline_runner``;
+#: aus einer Anfrage übernommen wird er nie.
+SCHLUSSPRUEFUNG = "schlusspruefung"
 
 #: Die Modi, die diese Übersetzung kennt.
 MODES: tuple[str, ...] = ("single", "sweep", "wf")
@@ -55,9 +62,14 @@ def command_for(
     mode: str,
     params: dict[str, Any] | None,
     *,
+    purpose: object | None = None,
     graph_has_param_space: Callable[[str], bool] | None = None,
 ) -> list[str]:
     """``{mode, strategy, universe, params}`` → argv für ``python -m quantrace``.
+
+    ``purpose`` geht als ``--purpose`` mit: die CLI prüft daran den gesperrten
+    Zeitraum und schreibt die Spur ins Ergebnis. Ohne Angabe rechnet sie einen
+    Testlauf.
 
     ``params`` darf Steuer-Keys (``start``, ``end``, ``folds``, ``rank_by``,
     ``param_space``, ``cost_model``, ``delisting_return``) und — im
@@ -80,6 +92,9 @@ def command_for(
     folds = str(p.pop("folds", 4))
     rank_by = p.pop("rank_by", None)
     param_space = p.pop("param_space", None)
+    schlusspruefung = p.pop(SCHLUSSPRUEFUNG, None)
+    if schlusspruefung and mode != "single":
+        raise ValueError("Die Schlussprüfung ist ein Einzellauf mit festen Parametern.")
 
     cost_model = p.pop("cost_model", None)
     if cost_model is not None:
@@ -120,6 +135,10 @@ def command_for(
     annahmen = ["--cost-model", str(cost_model)] if cost_model else []
     if delisting_return is not None:
         annahmen += ["--delisting-return", str(delisting_return)]
+    if purpose is not None:
+        annahmen += ["--purpose", coerce_purpose(purpose)]
+    if schlusspruefung:
+        annahmen += ["--schlusspruefung", str(schlusspruefung)]
 
     if mode == "single":
         cmd = [*base, "backtest", *common, *annahmen]

@@ -20,7 +20,7 @@ from pydantic import ValidationError
 from rich.console import Console
 from rich.table import Table
 
-from quantrace import membership, strategy_registry
+from quantrace import ergebnisdatei, membership, strategy_registry
 from quantrace.data_agent import (
     VORLAUF_TAGE,
     equal_weight_benchmark,
@@ -159,6 +159,40 @@ def _herkunft(universe: str, cfg: dict, md: MarketData):
     )
 
 
+def _auswahl(strategy: str, graph_spec: str) -> str:
+    """Die Strategie in der Schreibweise der API: ``graph:<slug>`` oder Registry-Name."""
+    return f"graph:{graph_spec}" if graph_spec else strategy
+
+
+def _zeitraum_pruefen(
+    auswahl: str, purpose: str, start: datetime, end: datetime, schlusspruefung: str = ""
+) -> None:
+    """Vor dem Laden: darf dieser Lauf diesen Zeitraum rechnen?
+
+    Die API prüft dasselbe beim Anlegen. Hier steht es noch einmal, weil ein
+    Lauf auch ohne sie startet, und weil der Worker nur diesen Befehl sieht.
+    """
+    from uuid import UUID
+
+    from quantrace import pruefzeitraum
+
+    if schlusspruefung:
+        try:
+            UUID(schlusspruefung)
+        except ValueError as e:
+            raise typer.BadParameter("--schlusspruefung erwartet eine Run-ID.") from e
+    try:
+        pruefzeitraum.pruefe(
+            strategie=auswahl,
+            purpose=purpose,
+            start=start,
+            ende=end,
+            schlusspruefung=bool(schlusspruefung),
+        )
+    except pruefzeitraum.PruefzeitraumError as e:
+        raise typer.BadParameter(str(e)) from e
+
+
 @app.command()
 def fetch(
     universe: str = typer.Option(..., help="Name in data/universes/*.yaml"),
@@ -228,6 +262,15 @@ def backtest(
         "Streichungen). 0 rechnet wie vor #318 — für den Vergleich mit "
         "Altergebnissen, nicht als Annahme.",
     ),
+    purpose: str = typer.Option(
+        "smoke",
+        "--purpose",
+        help="Spur: 'research' zählt als Versuch und rechnet nur bis zum Ende des "
+        "Suchzeitraums. 'smoke' ist ein Testlauf und nie ein Beleg.",
+    ),
+    schlusspruefung: str = typer.Option(
+        "", "--schlusspruefung", hidden=True, help="Run-ID der Schlussprüfung, setzt die API."
+    ),
     out: Path = typer.Option(Path("backtests/results"), help="Ergebnis-Verzeichnis"),
 ) -> None:
     """Führt einen Backtest aus und schreibt das Ergebnis als JSON."""
@@ -235,6 +278,8 @@ def backtest(
 
     from quantrace.backtest_runner import equity_points, run_backtest
 
+    auswahl = _auswahl(strategy, graph_spec)
+    _zeitraum_pruefen(auswahl, purpose, start, end, schlusspruefung)
     cfg = _load_universe_yaml(universe)
     md = _laufdaten(universe, cfg, start.date(), end.date())
 
@@ -265,10 +310,17 @@ def backtest(
         result = result.model_copy(update={"equity": equity_points(result.equity_curve)})
 
     out.mkdir(parents=True, exist_ok=True)
-    result_path = out / f"{strategy_id}__{universe}__{start.date()}__{end.date()}.json"
-    result_path.write_text(
-        json.dumps(result.model_dump(mode="json", exclude={"equity_curve"}), indent=2, default=str)
+    result_path = out / ergebnisdatei.name(
+        strategy_id, universe, start.date(), end.date(), purpose
     )
+    ausgabe = {
+        **result.model_dump(mode="json", exclude={"equity_curve"}),
+        **ergebnisdatei.kopf(auswahl, universe, purpose),
+        "params": dict(spec.params),
+    }
+    if schlusspruefung:
+        ausgabe["schlusspruefung"] = schlusspruefung
+    result_path.write_text(json.dumps(ausgabe, indent=2, default=str))
     _print_result(result)
     console.print(f"[blue]→[/blue] {result_path}")
     _coverage_melden(md)
@@ -315,11 +367,19 @@ def sweep(
         "Streichungen). 0 rechnet wie vor #318 — für den Vergleich mit "
         "Altergebnissen, nicht als Annahme.",
     ),
+    purpose: str = typer.Option(
+        "smoke",
+        "--purpose",
+        help="Spur: 'research' zählt als Versuch und rechnet nur bis zum Ende des "
+        "Suchzeitraums. 'smoke' ist ein Testlauf und nie ein Beleg.",
+    ),
     out: Path = typer.Option(Path("backtests/sweeps"), help="Ergebnis-Verzeichnis"),
 ) -> None:
     """Führt einen Parameter-Sweep aus: alle Kombinationen, sortiert nach Metrik."""
     import json as _json
 
+    auswahl = _auswahl(strategy, graph_spec)
+    _zeitraum_pruefen(auswahl, purpose, start, end)
     cfg = _load_universe_yaml(universe)
     md = _laufdaten(universe, cfg, start.date(), end.date())
 
@@ -360,10 +420,14 @@ def sweep(
 
     # Ergebnis speichern
     out.mkdir(parents=True, exist_ok=True)
-    result_path = out / f"sweep_{label}__{universe}__{start.date()}__{end.date()}.json"
-    result_path.write_text(
-        _json.dumps(result.model_dump(mode="json", exclude_none=True), indent=2, default=str)
+    result_path = out / ergebnisdatei.name(
+        f"sweep_{label}", universe, start.date(), end.date(), purpose, param_space
     )
+    ausgabe = {
+        **result.model_dump(mode="json", exclude_none=True),
+        **ergebnisdatei.kopf(auswahl, universe, purpose),
+    }
+    result_path.write_text(_json.dumps(ausgabe, indent=2, default=str))
     console.print(f"[blue]→[/blue] {result_path}")
     _coverage_melden(md)
 
@@ -500,11 +564,19 @@ def walkforward(
         "Streichungen). 0 rechnet wie vor #318 — für den Vergleich mit "
         "Altergebnissen, nicht als Annahme.",
     ),
+    purpose: str = typer.Option(
+        "smoke",
+        "--purpose",
+        help="Spur: 'research' zählt als Versuch und rechnet nur bis zum Ende des "
+        "Suchzeitraums. 'smoke' ist ein Testlauf und nie ein Beleg.",
+    ),
     out: Path = typer.Option(Path("backtests/walkforward"), help="Ergebnis-Verzeichnis"),
 ) -> None:
     """Führt eine Walk-Forward-Validation durch (Sweep auf Train, Test auf Test, rollierend)."""
     import json as _json
 
+    auswahl = _auswahl(strategy, graph_spec)
+    _zeitraum_pruefen(auswahl, purpose, start, end)
     cfg = _load_universe_yaml(universe)
     md = _laufdaten(universe, cfg, start.date(), end.date())
 
@@ -543,10 +615,17 @@ def walkforward(
 
     # Save to file
     out.mkdir(parents=True, exist_ok=True)
-    result_path = out / f"wf_{label}_{folds}folds__{universe}__{start.date()}__{end.date()}.json"
-    result_path.write_text(
-        _json.dumps(result.model_dump(mode="json", exclude_none=True), indent=2, default=str)
+    result_path = out / ergebnisdatei.name(
+        f"wf_{label}_{folds}folds", universe, start.date(), end.date(), purpose, param_space
     )
+    ausgabe = {
+        **result.model_dump(mode="json", exclude_none=True),
+        **ergebnisdatei.kopf(auswahl, universe, purpose),
+        # Welche Kombinationen je Abschnitt zur Wahl standen: ohne sie ließe
+        # sich aus dem Ergebnis nicht zählen, wie viel versucht wurde.
+        "param_space": param_space,
+    }
+    result_path.write_text(_json.dumps(ausgabe, indent=2, default=str))
     console.print(f"[blue]→[/blue] {result_path}")
     _coverage_melden(md)
 

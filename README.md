@@ -24,8 +24,8 @@ focus on your own ideas and your own edge.
 | **Data loader** (`quantrace/data_agent.py`) | Loads OHLCV via [OpenBB](https://openbb.co) (yfinance by default — no API key needed) and caches to Parquet. |
 | **Strategy interface** (`quantrace/strategy.py`) | One small base class. A strategy returns `(entries, exits)` and nothing else, so the engine stays swappable. |
 | **Backtest runner** (`quantrace/backtest_runner.py`) | A thin, consistent [vectorbt](https://vectorbt.dev) wrapper. Identical cost/slippage assumptions for every strategy, so comparisons are fair. |
-| **Evaluation** (`quantrace/evaluation.py`) | A weighted score across performance, risk, stability, realism, generalization, and simplicity — plus hard guardrails. Weights/targets live in a config you own. |
 | **Walk-forward & sweeps** (`quantrace/walk_forward.py`, `quantrace/sweep.py`) | Out-of-sample validation and parameter grids. |
+| **Locked test window** (`quantrace/pruefzeitraum.py`) | A `research` run may not reach past the search window. `holdout.start` lives in a config you own. |
 | **Statistics** (`quantrace/stats/`) | Probabilistic & Deflated Sharpe (Bailey & López de Prado), survivorship and cost-stress checks. |
 | **Strategy templates** (`strategies/templates/`) | SMA/EMA crossover, MACD, RSI(2), Bollinger, mean reversion, Donchian & ATR breakout, 12-1 momentum, buy & hold. All textbook, all ~20–40 lines. |
 | **CLI** (`quantrace/cli.py`) | `fetch`, `backtest`, `sweep`, `walkforward`, `compare`, `report`. |
