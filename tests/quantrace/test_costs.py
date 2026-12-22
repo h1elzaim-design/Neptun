@@ -199,12 +199,40 @@ def test_per_asset_class_resolves_and_persists_table(synthetic_md):
     assert dumped["config"]["symbol_costs"]["SPY"]["fees_bps"] == 0.5
 
 
-def test_flat_model_unchanged_and_default(synthetic_md):
+def test_kosten_je_klasse_sind_der_default(synthetic_md):
+    """`flat` lässt den Spread aus und machte am 2026-12-21 aus einem Rückstand
+    auf Buy-and-Hold einen Vorsprung."""
     from quantrace.backtest_runner import run_backtest
 
     result = run_backtest(_spec(), synthetic_md, BacktestConfig())
+    assert result.config.cost_model == "per_asset_class"
+    assert set(result.config.symbol_costs) == {"SPY", "QQQ"}
+
+
+def test_cli_default_ist_der_des_modells():
+    """Eine zweite Vorgabe in der CLI wäre eine zweite Wahrheit."""
+    import inspect
+
+    from quantrace import cli
+
+    for befehl in (cli.backtest, cli.sweep, cli.walkforward):
+        vorgabe = inspect.signature(befehl).parameters["cost_model"].default.default
+        assert vorgabe == BacktestConfig().cost_model
+
+
+def test_flat_bleibt_auf_wunsch(synthetic_md):
+    from quantrace.backtest_runner import run_backtest
+
+    result = run_backtest(_spec(), synthetic_md, BacktestConfig(cost_model="flat"))
     assert result.config.cost_model == "flat"
     assert result.config.symbol_costs is None
+
+
+def test_ausdrueckliche_pauschalsaetze_werden_nicht_verworfen():
+    assert BacktestConfig(fees_bps=0.0).cost_model == "flat"
+    assert BacktestConfig(slippage_bps=1.0).cost_model == "flat"
+    beide = BacktestConfig(fees_bps=1.0, cost_model="per_asset_class")
+    assert beide.cost_model == "per_asset_class"
 
 
 def test_higher_costs_hurt_performance(synthetic_md):

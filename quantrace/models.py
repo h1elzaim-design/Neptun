@@ -22,7 +22,7 @@ from datetime import UTC, date, datetime
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from quantrace.calendars import DEFAULT_CALENDAR, get_calendar
 from quantrace.calendars import periods_per_year as _ppy
@@ -379,12 +379,15 @@ class BacktestConfig(BaseModel):
     # heißt 4 bps round-trip. Gleiche Konvention wie SymbolCosts.
     fees_bps: float = Field(2.0, description="Fee in basis points per order side")
     slippage_bps: float = 5.0
-    # "flat": fees_bps/slippage_bps für alle Symbole (bisheriges Verhalten).
-    # "per_asset_class": der Runner löst pro Symbol Fees/Slippage/Spread aus
+    # "flat": fees_bps/slippage_bps für alle Symbole, ohne Spread. Nur noch auf
+    # ausdrücklichen Wunsch (seit 2026-12-22): pauschal 7 bps je Seite gegen
+    # 9,5 bei `us_equity_liquid` machten aus einem Rückstand auf Buy-and-Hold
+    # einen Vorsprung (docs/ENTSCHEIDUNGSPRUEFUNG.md, Befund 2).
+    # "per_asset_class" (Default): der Runner löst pro Symbol Fees/Slippage/Spread aus
     # config/costs.yaml auf (Klassifikation + Profile) und rechnet mit
     # per-Spalte-Kosten; die aufgelöste Tabelle landet in `symbol_costs`,
     # damit das persistierte Ergebnis seine Kosten-Annahmen dokumentiert.
-    cost_model: Literal["flat", "per_asset_class"] = "flat"
+    cost_model: Literal["flat", "per_asset_class"] = "per_asset_class"
     # Vorbelegt → gewinnt gegen config/costs.yaml (explizites Override, z.B.
     # für Stress-Szenarien); sonst füllt der Runner das Feld beim Auflösen.
     symbol_costs: dict[str, SymbolCosts] | None = None
@@ -476,6 +479,24 @@ class BacktestConfig(BaseModel):
         ),
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def _pauschalsaetze_meinen_flat(cls, data: Any) -> Any:
+        """Wer Pauschalsätze nennt und kein Modell, meint ``flat``.
+
+        ``per_asset_class`` liest ``fees_bps``/``slippage_bps`` nicht. Ohne diese
+        Regel würde ein ausdrückliches ``fees_bps=0`` wortlos verworfen. Sie
+        liest zugleich Ergebnisse von vor der Einführung der Kostenmodelle
+        richtig: die tragen beide Sätze und kein ``cost_model``.
+        """
+        if (
+            isinstance(data, dict)
+            and "cost_model" not in data
+            and ("fees_bps" in data or "slippage_bps" in data)
+        ):
+            return {**data, "cost_model": "flat"}
+        return data
+
 
 class TradeMetrics(BaseModel):
     n_trades: int
@@ -538,6 +559,11 @@ class BacktestResult(BaseModel):
     #: Rechner (#342). ``None`` auf Alt-Ergebnissen und auf Läufen in einem
     #: Sweep: dort steht der Stempel einmal oben auf dem Sweep.
     gerechnet_mit: Herkunft | None = None
+
+    #: Kontowert je Tag als ``[{date, value}]``. Nur Einzelläufe tragen ihn
+    #: hier; Sweep und Walk-Forward führen ``best_equity`` und ``oos_equity``.
+    #: Ohne ihn lässt sich keine Strategie tagesgenau gegen Buy-and-Hold prüfen.
+    equity: list[dict[str, Any]] | None = None
 
     # Rohartefakte (optional, nicht serialisiert in JSON)
     equity_curve: Any | None = Field(default=None, exclude=True)  # pd.Series — lazy

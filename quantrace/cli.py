@@ -201,9 +201,9 @@ def backtest(
         "Überschreibt die typisierten Optionen und gilt für alle Strategien.",
     ),
     cost_model: str = typer.Option(
-        "flat",
-        help="Kostenmodell: 'flat' (fees/slippage global) oder "
-        "'per_asset_class' (config/costs.yaml, pro Symbol)",
+        "per_asset_class",
+        help="Kostenmodell: 'per_asset_class' (config/costs.yaml, pro Symbol) oder "
+        "'flat' (fees/slippage global, ohne Spread)",
     ),
     capital_model: str = typer.Option(
         "shared",
@@ -223,7 +223,7 @@ def backtest(
     """Führt einen Backtest aus und schreibt das Ergebnis als JSON."""
     import json as _json
 
-    from quantrace.backtest_runner import run_backtest
+    from quantrace.backtest_runner import equity_points, run_backtest
 
     cfg = _load_universe_yaml(universe)
     md = _universe_data(universe, cfg, start.date(), end.date())
@@ -250,9 +250,12 @@ def backtest(
             result = result.model_copy(update={"regime_metrics": rm})
         except Exception as _re:
             logging.getLogger(__name__).warning("regime metrics skipped: %s", _re)
+        # Kontowert je Tag mitschreiben: Buy-and-Hold ist die Messlatte, und
+        # gegen eine Messlatte ohne Verlauf lässt sich nichts tagesgenau prüfen.
+        result = result.model_copy(update={"equity": equity_points(result.equity_curve)})
 
     out.mkdir(parents=True, exist_ok=True)
-    result_path = out / f"{strategy_id}__{start.date()}__{end.date()}.json"
+    result_path = out / f"{strategy_id}__{universe}__{start.date()}__{end.date()}.json"
     result_path.write_text(
         json.dumps(result.model_dump(mode="json", exclude={"equity_curve"}), indent=2, default=str)
     )
@@ -287,8 +290,8 @@ def sweep(
         help="Prozesse für das Grid. 0 = automatisch (cgroup-Kontingent), 1 = seriell.",
     ),
     cost_model: str = typer.Option(
-        "flat",
-        help="Kostenmodell: 'flat' oder 'per_asset_class' (config/costs.yaml)",
+        "per_asset_class",
+        help="Kostenmodell: 'per_asset_class' (config/costs.yaml) oder 'flat'",
     ),
     capital_model: str = typer.Option(
         "shared",
@@ -347,7 +350,7 @@ def sweep(
 
     # Ergebnis speichern
     out.mkdir(parents=True, exist_ok=True)
-    result_path = out / f"sweep_{label}__{start.date()}__{end.date()}.json"
+    result_path = out / f"sweep_{label}__{universe}__{start.date()}__{end.date()}.json"
     result_path.write_text(
         _json.dumps(result.model_dump(mode="json", exclude_none=True), indent=2, default=str)
     )
@@ -472,8 +475,8 @@ def walkforward(
         help="Prozesse für den Sweep pro Fold. 0 = automatisch, 1 = seriell.",
     ),
     cost_model: str = typer.Option(
-        "flat",
-        help="Kostenmodell: 'flat' oder 'per_asset_class' (config/costs.yaml)",
+        "per_asset_class",
+        help="Kostenmodell: 'per_asset_class' (config/costs.yaml) oder 'flat'",
     ),
     capital_model: str = typer.Option(
         "shared",
@@ -530,7 +533,7 @@ def walkforward(
 
     # Save to file
     out.mkdir(parents=True, exist_ok=True)
-    result_path = out / f"wf_{label}_{folds}folds__{start.date()}__{end.date()}.json"
+    result_path = out / f"wf_{label}_{folds}folds__{universe}__{start.date()}__{end.date()}.json"
     result_path.write_text(
         _json.dumps(result.model_dump(mode="json", exclude_none=True), indent=2, default=str)
     )

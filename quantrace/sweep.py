@@ -27,7 +27,7 @@ import numpy as np
 from pydantic import BaseModel, Field
 
 from quantrace import fortschritt
-from quantrace.backtest_runner import _resolve_annualization, run_backtest
+from quantrace.backtest_runner import _resolve_annualization, equity_points, run_backtest
 from quantrace.herkunft import Herkunft
 from quantrace.models import (
     BacktestConfig,
@@ -907,11 +907,7 @@ def sweep(
             # für Portfolio-Uniqueness/Attribution auf dem Selektionsergebnis.
             eq = getattr(runs[0].result, "equity_curve", None)
             if eq is not None and hasattr(eq, "index"):
-                pts = [
-                    {"date": ts.date().isoformat(), "value": float(v)}
-                    for ts, v in zip(eq.index, np.asarray(eq, dtype=float), strict=True)
-                    if np.isfinite(v)
-                ]
+                pts = equity_points(eq)
                 if len(pts) >= 8:
                     best_equity = pts
 

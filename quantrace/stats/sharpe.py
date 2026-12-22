@@ -384,6 +384,7 @@ def deflated_sharpe_from_summary(
     skew: float = 0.0,
     kurt: float = 3.0,
     n_trials: int | None = None,
+    benchmark_sharpe_period: float = 0.0,
 ) -> DeflatedSharpeResult:
     """Deflated Sharpe Ratio from summary statistics (no return series needed).
 
@@ -411,6 +412,11 @@ def deflated_sharpe_from_summary(
         Override for N when the true trial count exceeds the number of
         *scored* trials supplied (e.g. some trials failed). Defaults to
         ``len(trial_sharpes_period)``.
+    benchmark_sharpe_period:
+        Per-period Sharpe every trial would earn without skill. 0 tests against
+        cash; the Sharpe of buy-and-hold tests against the market. The selection
+        haircut comes on top: under this null the best of N lands at the
+        benchmark plus the expected maximum.
 
     Notes
     -----
@@ -431,7 +437,7 @@ def deflated_sharpe_from_summary(
     psr_result = probabilistic_sharpe_from_summary(
         observed_sharpe_period=observed_sharpe_period,
         n_obs=n_obs,
-        benchmark_sharpe_period=sr_star_period,
+        benchmark_sharpe_period=benchmark_sharpe_period + sr_star_period,
         skew=skew,
         kurt=kurt,
     )

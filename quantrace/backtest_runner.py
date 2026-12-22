@@ -522,6 +522,15 @@ def _shared_portfolio(
     )
 
 
+def equity_points(equity: pd.Series) -> list[dict[str, object]]:
+    """Kontowert je Tag in der Form, die alle Ergebnis-JSONs teilen."""
+    return [
+        {"date": ts.date().isoformat(), "value": float(v)}
+        for ts, v in zip(equity.index, np.asarray(equity, dtype=float), strict=True)
+        if np.isfinite(v)
+    ]
+
+
 def _aggregate_equity(pf, init_cash: float) -> pd.Series:
     val = pf.value()
     if isinstance(val, pd.DataFrame):

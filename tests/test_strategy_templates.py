@@ -61,8 +61,7 @@ def test_template_generates_at_least_one_signal(strat, synthetic_md):
     )
 
 
-def test_buy_and_hold_has_exactly_one_entry_per_symbol(synthetic_md):
+def test_buy_and_hold_will_jedes_papier_mit_kurs(synthetic_md):
     entries, exits = BuyAndHold().generate_signals(synthetic_md)
-    per_symbol = entries.sum(axis=0)
-    assert (per_symbol == 1).all(), f"Buy-and-Hold soll je Symbol genau 1 Entry haben, war: {per_symbol.to_dict()}"
+    assert entries.all().all(), "Buy-and-Hold soll jedes Papier mit Kurs halten wollen"
     assert not exits.any().any(), "Buy-and-Hold soll keine Exits haben"

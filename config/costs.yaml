@@ -1,0 +1,14 @@
+# Sample transaction costs, per order side, in basis points.
+#
+# Round placeholder values so the default cost model runs out of the box. They
+# are not measured and not a recommendation: replace them with your own.
+#
+#     effective_slippage_bps = slippage_bps + spread_bps / 2
+
+default_class: sample_equity
+
+classes:
+  sample_equity:
+    fees_bps: 1.0
+    slippage_bps: 5.0
+    spread_bps: 5.0
