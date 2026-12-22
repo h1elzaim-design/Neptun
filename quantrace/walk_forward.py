@@ -35,11 +35,24 @@ from quantrace.sweep import _run_return_stats, _run_returns, sweep
 log = logging.getLogger(__name__)
 
 
+#: Vorlauf je Fold. Zwei Handelsjahre, wie `data_agent.VORLAUF_TAGE`.
+VORLAUF_BARS = 504
+
+
 def _slice_market_data(md: MarketData, start: pd.Timestamp, end: pd.Timestamp) -> MarketData:
-    """Schneidet das MarketData-Objekt auf einen Zeitraum zu."""
-    sliced_frame = md.frame.loc[start:end]
-    if sliced_frame.empty:
+    """Schneidet das MarketData-Objekt auf einen Zeitraum zu, mit Vorlauf davor.
+
+    Der Vorlauf sind bis zu ``VORLAUF_BARS`` Bars vor ``start``. Aus ihnen
+    rechnen Indikatoren, gehandelt und gewertet wird ab ``start``
+    (``handel_ab``). Ohne ihn stand jedes Testfenster zu Beginn leer: ein
+    12-Monats-Signal verlor die ersten 252 Bars (Befund 5).
+    """
+    index = md.frame.index
+    von, bis = index.searchsorted(start), index.searchsorted(end, side="right")
+    if von >= bis:
         raise ValueError(f"Slice {start.date()}..{end.date()} ist leer.")
+    ab = max(0, von - VORLAUF_BARS)
+    sliced_frame = md.frame.iloc[ab:bis]
 
     # Ein Fold schneidet die Zeit. Kosten, Kalender und Datenbefunde bleiben
     # die des Universums. Die Maske wird zusammen mit den Kursen geschnitten.
@@ -48,7 +61,8 @@ def _slice_market_data(md: MarketData, start: pd.Timestamp, end: pd.Timestamp) -
         symbols=md.symbols,
         timeframe=md.timeframe,
         provider=md.provider,
-        start=sliced_frame.index[0].date(),
+        start=index[von].date(),
+        handel_ab=index[von].date() if ab < von else None,
         end=sliced_frame.index[-1].date(),
         adjusted=md.adjusted,
         calendar=md.calendar,
@@ -57,7 +71,11 @@ def _slice_market_data(md: MarketData, start: pd.Timestamp, end: pd.Timestamp) -
         unusable_symbols=dict(md.unusable_symbols),
         delisting_returns=dict(md.delisting_returns),
         frame=sliced_frame,
-        tradable=md.tradable.loc[start:end] if md.tradable is not None else None,
+        tradable=(
+            md.tradable.loc[sliced_frame.index[0] : sliced_frame.index[-1]]
+            if md.tradable is not None
+            else None
+        ),
     )
 
 
@@ -115,9 +133,12 @@ def _raten(raum: dict[str, Any]) -> int:
 def _infer_embargo(spec: StrategySpec) -> tuple[int | None, str]:
     """Wieviele Bars zwischen Train-Ende und OOS-Start — und woher die Zahl kommt.
 
-    Ein OOS-Fenster darf einem Indikator mit Lookback ``L`` nicht erlauben,
-    Preise aus dem Train-Fenster zu lesen. Das Embargo ist deshalb der längste
-    Lookback, den irgendeine gesweepte Konfiguration benutzt.
+    Der Abstand trennt, worauf die Parameter gewählt wurden, von dem, woran sie
+    gemessen werden: benachbarte Tage teilen sich Kursbewegung und offene
+    Positionen. Als Maß dient der längste Lookback der gesweepten Konfigurationen.
+
+    Dass ein Indikator im Testfenster Kurse von davor **liest**, ist dagegen
+    erlaubt und gewollt: sie waren an dem Tag bekannt.
 
     Drei Fälle, und die Unterscheidung ist der ganze Punkt:
 
@@ -244,7 +265,7 @@ def walk_forward(
     # behalten.
     embargo = 0 if embargo_bars is None else embargo_bars
     splits = split_walk_forward(
-        data.frame.index, n_folds=n_folds, train_ratio=train_ratio, embargo=embargo
+        data.handelsindex, n_folds=n_folds, train_ratio=train_ratio, embargo=embargo
     )
     # **Die Basislinie ist `n_folds - 1`, nicht `n_folds`.**
     # `split_walk_forward` beginnt bei `k=0` mit `test_start_i = 0` — davor
@@ -266,7 +287,7 @@ def walk_forward(
             n_folds,
             embargo,
             embargo_quelle,
-            len(data.frame.index),
+            len(data.handelsindex),
         )
 
     resolved_config = None

@@ -61,6 +61,7 @@ gemeinte Heuristik einen Sprung von +303 % in ``CTAS`` geschrieben hat.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import logging
@@ -76,11 +77,30 @@ log = logging.getLogger(__name__)
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
-#: Was rechnet. ``data/universes`` und ``data/corrections`` haben eigene
-#: Felder; ``agents/`` und ``api/`` rechnen nicht, sie rendern und verteilen.
-CODE_PFADE: tuple[str, ...] = ("quantrace", "strategies", "config", "pyproject.toml")
+#: Wo die Rechnung beginnt. Von hier aus folgt der Stempel den Importen.
+RECHEN_WURZELN: tuple[str, ...] = (
+    "quantrace/backtest_runner.py",
+    "quantrace/data_agent.py",
+    "quantrace/graph",
+    "quantrace/sweep.py",
+    "quantrace/walk_forward.py",
+    "strategies",
+)
+#: Was rechnet, ohne importiert zu werden. ``data/universes`` und
+#: ``data/corrections`` haben eigene Felder. Governance-Schwellen, Nutzer und
+#: Sprachmodell-Preise fehlen absichtlich: sie bewerten oder verwalten.
+RECHEN_DATEIEN: tuple[str, ...] = (
+    "config/costs.yaml",
+    "config/data_sources/foreign_listings.yaml",
+    "pyproject.toml",
+)
+#: Stempel, Fortschrittsanzeige und Ablageordner werden importiert, ändern aber
+#: keine Zahl.
+_RECHNET_NICHT = frozenset(
+    {"quantrace/herkunft.py", "quantrace/fortschritt.py", "quantrace/vault_layout.py"}
+)
 
-#: Dateien, die in ``CODE_PFADE`` liegen, aber nichts ausrechnen. Bytecode
+#: Dateien, die in den Pfaden liegen, aber nichts ausrechnen. Bytecode
 #: wird aus dem Quelltext erzeugt, und wer ihn mithasht, bekommt je Python-
 #: Version einen anderen Stempel für denselben Code.
 _IGNORIERT = ("__pycache__", ".pyc", ".pyo", ".DS_Store")
@@ -134,7 +154,55 @@ def _dateien(wurzel: Path, pfade: tuple[str, ...]) -> list[Path]:
     return sorted(aus)
 
 
-def code_hash(wurzel: Path | None = None, pfade: tuple[str, ...] = CODE_PFADE) -> str:
+def _importe(datei: Path, wurzel: Path) -> list[Path]:
+    """Die eigenen Module, die ``datei`` importiert, auch innerhalb von Funktionen."""
+    baum = ast.parse(datei.read_text(encoding="utf-8"))
+    paket = datei.relative_to(wurzel).parent.parts
+    namen: set[str] = set()
+    for knoten in ast.walk(baum):
+        if isinstance(knoten, ast.Import):
+            namen.update(a.name for a in knoten.names)
+        elif isinstance(knoten, ast.ImportFrom):
+            basis = knoten.module or ""
+            if knoten.level:
+                oben = paket[: len(paket) - knoten.level + 1]
+                basis = ".".join([*oben, basis] if basis else oben)
+            namen.add(basis)
+            # `from quantrace import costs` nennt das Modul erst im Namen.
+            namen.update(f"{basis}.{a.name}" for a in knoten.names)
+    aus: list[Path] = []
+    for name in namen:
+        teile = name.split(".")
+        if teile[0] not in {"quantrace", "strategies"}:
+            continue
+        # Jedes Paket auf dem Weg läuft beim Import mit.
+        for i in range(1, len(teile) + 1):
+            stamm = wurzel.joinpath(*teile[:i])
+            aus.extend(p for p in (stamm / "__init__.py", stamm.with_suffix(".py")) if p.is_file())
+    return aus
+
+
+def rechnende_dateien(wurzel: Path | None = None) -> list[str]:
+    """Alles, was eine Zahl im Ergebnis ändern kann, relativ zur Wurzel.
+
+    Bis 2026-12-22 zählte jede Datei unter ``quantrace/`` und ``config/``. Ein
+    neuer Benutzer oder ein Fix an der Handelsanbindung machte damit jedes alte
+    Ergebnis zu „anderer Code" (Befund 13).
+    """
+    wurzel = wurzel or _REPO_ROOT
+    offen = [f for f in _dateien(wurzel, RECHEN_WURZELN) if f.suffix == ".py"]
+    gesehen: set[Path] = set()
+    while offen:
+        datei = offen.pop()
+        if datei in gesehen or datei.relative_to(wurzel).as_posix() in _RECHNET_NICHT:
+            continue
+        gesehen.add(datei)
+        offen.extend(_importe(datei, wurzel))
+    gesehen.update(_dateien(wurzel, RECHEN_DATEIEN))
+    return sorted(f.relative_to(wurzel).as_posix() for f in gesehen)
+
+
+def code_hash(wurzel: Path | None = None, pfade: tuple[str, ...] | None = None) -> str:
     """Inhaltshash der rechnenden Dateien — Pfad und Bytes je Datei.
 
     Der Pfad gehört dazu (relativ zur Wurzel): eine umbenannte Datei ist ein
@@ -143,7 +211,7 @@ def code_hash(wurzel: Path | None = None, pfade: tuple[str, ...] = CODE_PFADE) -
     """
     wurzel = wurzel or _REPO_ROOT
     h = hashlib.sha256()
-    for f in _dateien(wurzel, pfade):
+    for f in _dateien(wurzel, tuple(rechnende_dateien(wurzel)) if pfade is None else pfade):
         h.update(f.relative_to(wurzel).as_posix().encode())
         h.update(b"\0")
         h.update(f.read_bytes())
@@ -180,7 +248,7 @@ def commit(wurzel: Path | None = None) -> str | None:
     if not sha:
         return None
     geaendert = _git(
-        wurzel, "status", "--porcelain", "--untracked-files=no", "--", *CODE_PFADE
+        wurzel, "status", "--porcelain", "--untracked-files=no", "--", *rechnende_dateien(wurzel)
     )
     return f"{sha}+geaendert" if geaendert else sha
 

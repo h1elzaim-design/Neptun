@@ -18,17 +18,23 @@ Die Leseseite. ``quantrace.screen.reconstitute`` erzeugt die Mitgliedschaft
 
 * ``from_universe_config`` — ``membership:`` aus der Universe-YAML
 * ``symbols_on`` — wer gehört an Tag X dazu
-* ``apply`` — der Kursrahmen, aber ohne Nichtmitglieder
+* ``apply`` — der Kursrahmen samt Maske, wann ein Papier gehalten werden darf
 
 ## Die eine Regel
 
 **Ein Papier ist an einem Tag handelbar oder es ist es nicht** — dazwischen
-gibt es nichts. ``apply`` setzt alles außerhalb der Mitgliedschaft auf ``NaN``,
-und zwar für *alle* OHLCV-Felder gemeinsam. Das ist bewusst dieselbe Form, die
-der survivorship-freie Lake ohnehin liefert: ein Papier, das 2008 aufhört zu
-handeln, hat danach keine Zeilen. Der Rechenpfad musste damit schon vorher
-umgehen können — Mitgliedschaft erzeugt keinen neuen Sonderfall, sie benutzt
-den vorhandenen.
+gibt es nichts. Die Antwort steht in ``MarketData.tradable``, und der
+Backtest-Runner setzt sie durch.
+
+**Die Kurse vor der Mitgliedschaft bleiben stehen** (seit 2026-12-22). Bis dahin
+setzte ``apply`` sie auf ``NaN``, *bevor* die Strategie rechnete. Diese Kurse
+waren damals aber bekannt, sie zu lesen ist kein Look-ahead. Ohne sie fehlte
+einem 12-Monats-Signal an 23 % aller Mitglied-Tage die Historie, Buy-and-Hold
+nicht (docs/ENTSCHEIDUNGSPRUEFUNG.md, Befund 5).
+
+**Wer Papiere untereinander vergleicht, muss die Maske selbst anwenden**
+(``Strategy.nur_mitglieder``): ein Rang über Papiere, die erst später gewählt
+wurden, wäre einer. ``tests/quantrace/test_vorlauf.py`` prüft jede Vorlage.
 
 Die Alternative wäre gewesen, je Periode einen eigenen Rahmen zu laden und die
 Ergebnisse zu verketten. Das hätte an jeder Periodengrenze einen Bruch erzeugt
@@ -287,7 +293,8 @@ class Membership:
 
         Drei Dinge passieren, und alle drei sind sichtbar:
 
-        1. Kurse außerhalb der Mitgliedschaft werden ``NaN``.
+        1. ``tradable`` sagt je Tag und Papier, ob es dazugehört. Die Kurse
+           selbst bleiben unverändert (siehe Modulkopf).
         2. Symbole, die im geladenen Fenster **nie** Mitglied sind, fliegen
            samt Spalten raus — sonst stünden sie in ``md.symbols`` und jede
            Gleichgewichtung teilte Kapital auf Papiere auf, die nicht im
@@ -295,29 +302,29 @@ class Membership:
            Mitglied ohne Lake-Daten sein, und das ist eine Datenlücke, keine
            Aussage über die Mitgliedschaft. Beides in einen Topf zu werfen
            hieße, eine Lücke als Absicht zu protokollieren.
-        3. ``content_hash`` wird neu gerechnet, und zwar **erzwungen**:
-           ``model_post_init`` hasht Form, ersten und letzten Index und die
-           letzte Zeile. Wächst der Korb monoton (die letzte Periode enthält
-           alles), sind die alle vier identisch — der maskierte Rahmen trüge
-           die Kennung des unmaskierten, und zwei verschiedene Läufe wären im
-           Vault nicht auseinanderzuhalten.
+        3. ``content_hash`` wird neu gerechnet: er geht über die Kurse, und die
+           sind mit und ohne Mitgliedschaft dieselben. Zwei verschiedene Läufe
+           wären im Vault sonst nicht auseinanderzuhalten.
         """
         import hashlib
 
         from quantrace.models import MarketData as _MarketData
 
-        maskiert = self.mask_frame(md.frame)
-        if maskiert.empty:
+        frame = md.frame
+        if frame.empty:
             return md
 
-        spalten = list(dict.fromkeys(maskiert.columns.get_level_values(0)))
+        spalten = list(dict.fromkeys(frame.columns.get_level_values(0)))
+        schluss = frame.xs("close", level=-1, axis=1)
+        mitglied = self.tradable_frame(frame.index, list(schluss.columns))
+        hat_kurs = (schluss.notna() & mitglied).any()
         nie_mitglied = {
             sym for sym in spalten if not any(_norm(sym) in p.symbols for p in self.periods)
         }
         ohne_daten = {
             sym
             for sym in spalten
-            if sym not in nie_mitglied and bool(maskiert[sym].isna().to_numpy().all())
+            if sym not in nie_mitglied and not bool(hat_kurs[sym])
         }
         if ohne_daten:
             log.warning(
@@ -331,7 +338,7 @@ class Membership:
                 md.universe, len(nie_mitglied), ", ".join(sorted(nie_mitglied)),
             )
         if leer:
-            maskiert = maskiert.drop(columns=leer, level=0)
+            frame = frame.drop(columns=leer, level=0)
 
         entfernt = set(leer)
         uebrig = [s for s in md.symbols if s not in entfernt]
@@ -343,18 +350,15 @@ class Membership:
                 "liegt daneben."
             )
 
-        # Der Hash über den beschnittenen Inhalt — nicht der geerbte. Das
-        # Standardverfahren aus `model_post_init` sieht die Maske im Inneren
-        # des Rahmens nicht, deshalb hier explizit über die NaN-Struktur.
+        # Der Kurs-Hash sieht die Mitgliedschaft nicht, also kommt sie dazu.
         digest = hashlib.sha256(md.content_hash.encode())
-        digest.update(maskiert.isna().to_numpy().tobytes())
         digest.update(repr([(p.start, p.end, sorted(p.symbols)) for p in self.periods]).encode())
 
         # Die Mitgliedschaft als eigene Maske, nicht aus NaN erschlossen: der
         # Backtest muss ein Ausscheiden (verkaufen) von einer Handelsaussetzung
         # (durchhalten) unterscheiden können, und in den Kursen sehen beide
         # gleich aus. Siehe `backtest_runner._close_untradable`.
-        handelbar = _tradable_frame(self, maskiert)
+        handelbar = _tradable_frame(self, frame)
 
         return _MarketData(
             universe=md.universe,
@@ -376,15 +380,16 @@ class Membership:
             delisting_returns={
                 s: r for s, r in md.delisting_returns.items() if s in set(uebrig)
             },
-            frame=maskiert,
+            frame=frame,
             tradable=handelbar,
+            handel_ab=md.handel_ab,
             content_hash=digest.hexdigest()[:16],
         )
 
-def _tradable_frame(m: Membership, maskiert: pd.DataFrame) -> pd.DataFrame:
+def _tradable_frame(m: Membership, frame: pd.DataFrame) -> pd.DataFrame:
     """Die Handelbarkeitsmaske zum beschnittenen Rahmen."""
-    symbole = list(dict.fromkeys(maskiert.columns.get_level_values(0)))
-    return m.tradable_frame(maskiert.index, symbole)
+    symbole = list(dict.fromkeys(frame.columns.get_level_values(0)))
+    return m.tradable_frame(frame.index, symbole)
 
 
 def from_universe_config(cfg: dict[str, Any]) -> Membership | None:

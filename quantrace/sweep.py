@@ -646,7 +646,12 @@ def _aufwaermen(
         if tradable is not None:
             tradable = tradable.reindex(index=zeilen, columns=symbole)
         mini = data.model_copy(
-            update={"frame": klein, "tradable": tradable, "symbols": symbole}
+            update={
+                "frame": klein,
+                "tradable": tradable,
+                "symbols": symbole,
+                "handel_ab": None,
+            }
         )
         run_spec = spec.model_copy(update={"params": {**spec.params, **params}})
         run_backtest(run_spec, mini, config)

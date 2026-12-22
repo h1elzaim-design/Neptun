@@ -244,11 +244,11 @@ def test_wer_aus_dem_universum_faellt_zahlt_keinen_abschlag():
     """Der teuerste Fall, den die Vorgabe allein falsch bucht.
 
     `us_top500_liquid` rekonstituiert quartalsweise und führt über zwanzig
-    Jahre 1.934 Kürzel. Jeder Abgang hinterlässt denselben NaN-Schwanz wie ein
-    Delisting — ohne die Mitgliedschaftsmaske bekämen sie alle den
-    Insolvenz-Abschlag, und der Fehler zeigte diesmal nach unten.
+    Jahre 1.934 Kürzel. Wer herausfällt, handelt weiter: verkauft wird zum Kurs
+    dieses Tages, ohne Abschlag.
     """
     close, tradable = _ausgeschieden(ab=20)
+    close["B"] = 50.0
     idx = close.index
     entries = pd.DataFrame(False, index=idx, columns=["A", "B"])
     entries.iloc[2] = True
@@ -365,17 +365,28 @@ class TestErloesAnnahmen:
         )
         assert annahmen == {"B": 0.0}, "A bricht nicht ab und darf nicht auftauchen"
 
-    def test_ohne_widerspruch_bleibt_die_karte_still(self, monkeypatch):
-        """Kein Eintrag heißt „nichts Besseres bekannt", nicht „kein Abschlag"."""
+    def test_nach_einem_absturz_bleibt_der_abschlag(self, monkeypatch):
+        """Kein Eintrag heißt: es gilt die vorsichtige Vorgabe."""
         from quantrace import data_agent, resolve
 
         monkeypatch.setattr(resolve, "mit_kursen_nach", lambda instr, ende: set())
+        frame = self._frame().copy()
+        reihe = frame[("B", "close")].dropna()
+        frame.loc[reihe.index[-1], ("B", "close")] = reihe.iloc[-2] * 0.2
         assert (
             data_agent._erloes_annahmen(
-                self._frame(), {"A": "isin.A", "B": "isin.B"}, date(2021, 12, 31)
+                frame, {"A": "isin.A", "B": "isin.B"}, date(2021, 12, 31)
             )
             == {}
         )
+
+    def test_wer_nahe_am_hoch_verschwindet_wurde_uebernommen(self, monkeypatch):
+        from quantrace import data_agent, resolve
+
+        monkeypatch.setattr(resolve, "mit_kursen_nach", lambda instr, ende: set())
+        assert data_agent._erloes_annahmen(
+            self._frame(), {"A": "isin.A", "B": "isin.B"}, date(2021, 12, 31)
+        ) == {"B": 0.0}
 
     def test_ein_vollstaendiger_rahmen_fragt_die_karte_gar_nicht(self, monkeypatch):
         """Ein LIST über die Karte für 1.900 Symbole, von denen keines abbricht,

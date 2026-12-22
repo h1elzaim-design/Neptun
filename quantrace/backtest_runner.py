@@ -143,16 +143,24 @@ def _execute_inner(
     close = close_prices(data)
     entries, exits = strategy.generate_signals(data)
     entries, exits = _lag_signals(entries, exits, config.execution_lag)
+    im_handel = _im_handel(data, close)
+    if im_handel is not None:
+        entries = _einstieg_beim_beitritt(entries, exits, close.notna() & im_handel)
     # NACH dem Lag: der Zwangs-Exit ist keine Strategie-Entscheidung, die
     # verzögert gehandelt würde, sondern eine Ausführungsschranke.
     close, entries, exits = _close_untradable(
         close,
         entries,
         exits,
-        getattr(data, "tradable", None),
+        im_handel,
         delisting_return=config.delisting_return,
         je_symbol=getattr(data, "delisting_returns", None),
     )
+    if data.handel_ab is not None:
+        ab = pd.Timestamp(data.handel_ab)
+        close, entries, exits = close.loc[ab:], entries.loc[ab:], exits.loc[ab:]
+        if close.empty:
+            raise ValueError(f"Ab {data.handel_ab} gibt es keinen Handelstag im Datensatz.")
 
     fees, slippage, config = _cost_inputs(close, config, data)
 
@@ -281,9 +289,18 @@ def _cost_inputs(
     # Deshalb wird die Slippage hier **pro Zelle** statt pro Spalte: das
     # Maximum aus der Klassenzahl und dem kleinstmöglichen Halbspread an
     # diesem Kurs. Eine Untergrenze, also kann sie Kosten nur erhöhen.
-    from quantrace.costs import spread_untergrenze_bps
+    from quantrace.costs import (
+        DEZIMALKURSE_AB,
+        HALBSPREAD_VOR_DEZIMAL_BPS,
+        spread_untergrenze_bps,
+    )
 
     boden = spread_untergrenze_bps(close.to_numpy()) / 10_000.0
+    vor_dezimal = np.asarray(close.index < pd.Timestamp(DEZIMALKURSE_AB))
+    if vor_dezimal.any():
+        boden[vor_dezimal] = np.maximum(
+            boden[vor_dezimal], HALBSPREAD_VOR_DEZIMAL_BPS / 10_000.0
+        )
     slippage_je_zelle = np.maximum(np.broadcast_to(slippage, boden.shape), boden)
 
     if isinstance(close, pd.Series):
@@ -321,6 +338,41 @@ def _lag_signals(
         entries.shift(lag, fill_value=False),
         exits.shift(lag, fill_value=False),
     )
+
+
+def _im_handel(data: MarketData, close: pd.DataFrame) -> pd.DataFrame | None:
+    """Wann ein Papier gehalten werden darf: Mitglied **und** nach dem Vorlauf.
+
+    ``None``, wenn beides nie einschränkt (flaches Universum ohne Vorlauf).
+    """
+    if data.tradable is None and data.handel_ab is None:
+        return None
+    if data.tradable is None:
+        maske = pd.DataFrame(True, index=close.index, columns=close.columns)
+    else:
+        maske = (
+            data.tradable.reindex(index=close.index, columns=close.columns)
+            .fillna(False)
+            .astype(bool)
+        )
+    if data.handel_ab is not None:
+        maske &= np.asarray(close.index >= pd.Timestamp(data.handel_ab))[:, None]
+    return maske
+
+
+def _einstieg_beim_beitritt(
+    entries: pd.DataFrame, exits: pd.DataFrame, handelbar: pd.DataFrame
+) -> pd.DataFrame:
+    """Kommt ein Papier dazu, das die Strategie gerade halten will, wird gekauft.
+
+    Die Signale laufen auf der vollen Historie, das Kaufsignal kann also **vor**
+    dem Beitritt gelegen haben. Ohne diesen Schritt verfiele es, und die
+    Strategie bliebe bis zum nächsten Kreuzen draußen, während Buy-and-Hold vom
+    ersten Tag an hält (docs/ENTSCHEIDUNGSPRUEFUNG.md, Befund 5). Der Zustand
+    kommt aus den bereits verzögerten Signalen, liest also nichts Neues.
+    """
+    neu = handelbar & ~handelbar.shift(fill_value=False).astype(bool)
+    return entries | (_held_mask(entries, exits) & neu)
 
 
 def _close_untradable(
@@ -372,10 +424,8 @@ def _close_untradable(
     würde entweder durchgehalten (falsch) oder bei jeder Lücke verkauft (auch
     falsch).
 
-    Dieselbe Maske entscheidet mit, wo der Abschlag **nicht** gilt. ``apply``
-    setzt die Kurse außerhalb der Mitgliedschaft auf ``NaN``; im Rahmen ist ein
-    Abgang aus dem Index von einem Delisting nicht zu unterscheiden, und ohne
-    die Maske bekäme jede Rekonstitution den Insolvenz-Abschlag aufgebucht.
+    Ein Abgang aus dem Index ist kein Delisting: die Kurse laufen im Rahmen
+    weiter, der Verkauf geschieht zum Kurs dieses Tages und ohne Abschlag.
     """
     handelbar = close.notna()
     voll = bool(handelbar.all().all())
@@ -383,9 +433,6 @@ def _close_untradable(
         return close, entries, exits
 
     raus = pd.DataFrame(False, index=close.index, columns=close.columns)
-    # Die Mitgliedschaftsmaske wird **vor** dem Kursteil gebraucht statt erst
-    # danach: sie entscheidet mit, ob ein NaN-Schwanz das Ende des Papiers ist
-    # oder nur das Ende seiner Zugehörigkeit.
     im_universum = (
         tradable.reindex(index=close.index, columns=close.columns).fillna(False).astype(bool)
         if tradable is not None
@@ -397,16 +444,6 @@ def _close_untradable(
         # über die Handelbarkeit. Nur wo das False ist, endet der Lauf.
         spaeter = handelbar[::-1].cummax()[::-1].astype(bool)
         endgueltig = ~spaeter & handelbar.shift(fill_value=False)
-        if im_universum is not None:
-            # `membership.apply` setzt die Kurse außerhalb der Mitgliedschaft
-            # auf NaN — im Rahmen sieht das genauso aus wie ein Delisting. Ein
-            # rekonstituiertes Universum wirft aber *quartalsweise* Papiere
-            # hinaus, die weiterhandeln: ohne diese Zeile bekäme jeder Abgang
-            # aus `us_top500_liquid` (1.934 Kürzel über 20 Jahre) den
-            # Insolvenz-Abschlag. Der Ausstieg wird weiter gebucht — unten, aus
-            # der Maske, und dort zum letzten Kurs, weil er einer ist.
-            endgueltig &= im_universum
-            spaeter = spaeter | ~im_universum
         raus |= endgueltig
         close = close.ffill()
         # Der Abschlag gilt ab dem ersten Bar ohne Kurs — genau dem, auf dem
@@ -465,7 +502,12 @@ def _held_mask(entries: pd.DataFrame, exits: pd.DataFrame) -> pd.DataFrame:
     return state.ffill().fillna(0.0).astype(bool)
 
 
-def _shared_target_sizes(held: pd.DataFrame, invested_fraction: float) -> pd.DataFrame:
+def _shared_target_sizes(
+    held: pd.DataFrame,
+    invested_fraction: float,
+    close: pd.DataFrame | None = None,
+    band: float = 0.0,
+) -> pd.DataFrame:
     """Zielgewichts-Matrix für den Shared-Pfad — NaN heißt "keine Order".
 
     Auf Bars, an denen sich die Mitgliedschaft ändert (irgendein Symbol kommt
@@ -474,7 +516,13 @@ def _shared_target_sizes(held: pd.DataFrame, invested_fraction: float) -> pd.Dat
     ausscheidende das Ziel 0 (Vollverkauf). Alle übrigen Zellen sind NaN —
     vectorbt platziert dort keine Order, die Gewichte driften mit dem Markt
     bis zum nächsten Signalwechsel. k=0 heißt: alles verkaufen, 100% Cash.
+
+    Mit ``band > 0`` bleiben bestehende Positionen auch an diesen Bars liegen,
+    solange ihr Gewicht höchstens ``band`` (relativ) vom Ziel abweicht, siehe
+    ``_ziele_mit_band``.
     """
+    if band > 0 and close is not None:
+        return _ziele_mit_band(held, invested_fraction, close, band)
     k = held.sum(axis=1)
     weights = (
         held.astype(float).div(k.where(k > 0, other=np.nan), axis=0).fillna(0.0)
@@ -486,6 +534,55 @@ def _shared_target_sizes(held: pd.DataFrame, invested_fraction: float) -> pd.Dat
     involved = held | held.shift(fill_value=False)
     order_mask = involved & changed.to_numpy()[:, None]
     return weights.where(order_mask, other=np.nan)
+
+
+def _ziele_mit_band(
+    held: pd.DataFrame, anteil: float, close: pd.DataFrame, band: float
+) -> pd.DataFrame:
+    """Zielgewichte, bei denen nur geordert wird, was wirklich abweicht.
+
+    Ein- und Ausstiege werden immer gehandelt. Eine bestehende Position nur,
+    wenn sie mehr als ``band`` relativ vom Ziel ``anteil / k`` weg ist. Läuft
+    die Summe der Gewichte dadurch vom investierten Anteil weg, wird alles neu
+    gestellt: nach oben fehlte sonst das Geld für den nächsten Kauf, nach unten
+    läge es brach.
+
+    Die Gewichte werden dafür mit den Kursen fortgeschrieben. Kosten gehen nicht
+    ein; sie verschieben ein Gewicht um Hundertstel, die Schwelle liegt bei
+    einem Fünftel.
+    """
+    h = held.to_numpy()
+    kurs = close.to_numpy(dtype=float)
+    ziele = np.full(h.shape, np.nan)
+    gewicht = np.zeros(h.shape[1])
+    bar = 1.0
+    vorher = np.zeros(h.shape[1], dtype=bool)
+    toleranz = min(0.05, (1.0 - anteil) / 2)
+    for t in range(h.shape[0]):
+        if t:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                r = kurs[t] / kurs[t - 1]
+            gewicht *= np.where(np.isfinite(r), r, 1.0)
+            wert = gewicht.sum() + bar
+            gewicht /= wert
+            bar /= wert
+        jetzt = h[t]
+        if np.array_equal(jetzt, vorher):
+            continue
+        k = int(jetzt.sum())
+        ziel = anteil / k if k else 0.0
+        handeln = jetzt != vorher
+        if k:
+            handeln |= jetzt & (np.abs(gewicht / ziel - 1.0) > band)
+            summe = np.where(handeln, np.where(jetzt, ziel, 0.0), gewicht).sum()
+            if abs(summe - anteil) > toleranz:
+                handeln = jetzt | vorher
+        neu = np.where(jetzt, ziel, 0.0)
+        ziele[t, handeln] = neu[handeln]
+        gewicht = np.where(handeln, neu, gewicht)
+        bar = 1.0 - gewicht.sum()
+        vorher = jetzt
+    return pd.DataFrame(ziele, index=held.index, columns=held.columns)
 
 
 def _shared_portfolio(
@@ -507,7 +604,7 @@ def _shared_portfolio(
     Cash finanziert werden. Verifiziert gegen vectorbt 1.1.0.
     """
     held = _held_mask(entries, exits)
-    size = _shared_target_sizes(held, config.size)
+    size = _shared_target_sizes(held, config.size, close, config.rebalance_band)
     return vbt.Portfolio.from_orders(
         close=close,
         size=size,
@@ -569,7 +666,10 @@ def _compute_metrics(equity: pd.Series, ann: float) -> dict[str, float]:
     std = ret.std(ddof=1)
     sharpe = float(np.sqrt(ann) * ret.mean() / std) if std > 0 else 0.0
 
-    downside = ret[ret < 0].std(ddof=1)
+    # Abweichung nach unten **von null**, über alle Tage. Die Streuung der
+    # Verlusttage um ihr eigenes Mittel wäre null, wenn jeder Verlust gleich
+    # groß ist, egal wie groß (docs/ENTSCHEIDUNGSPRUEFUNG.md, Befund 6).
+    downside = float(np.sqrt((ret.clip(upper=0.0) ** 2).mean()))
     sortino = float(np.sqrt(ann) * ret.mean() / downside) if downside > 0 else 0.0
 
     running_max = equity.cummax()
@@ -642,7 +742,8 @@ def _turnover_annual(pf, equity: pd.Series, annualization: float) -> float | Non
 
 def _trade_metrics(pf) -> TradeMetrics:
     try:
-        trades = pf.trades.records_readable
+        # Positionen, nicht `pf.trades`: dort ist jeder Teilverkauf ein Trade.
+        trades = pf.positions.records_readable
     except Exception:  # pragma: no cover — vectorbt versionsabhängig
         trades = pd.DataFrame()
 
@@ -660,8 +761,11 @@ def _trade_metrics(pf) -> TradeMetrics:
     rets = trades["Return"].astype(float)
     winners = rets[rets > 0]
     losers = rets[rets < 0]
-    gross_win = winners.sum()
-    gross_loss = -losers.sum()
+    # In Geld, nicht als Summe von Renditen: 50 % auf eine kleine Position
+    # wiegen sonst so viel wie 50 % auf eine große.
+    pnl = trades["PnL"].astype(float)
+    gross_win = pnl[pnl > 0].sum()
+    gross_loss = -pnl[pnl < 0].sum()
     # Cap at a large finite value instead of inf: a strategy with zero losing
     # trades would otherwise serialise to invalid JSON (`Infinity`) and poison
     # any downstream ranking or averaging.

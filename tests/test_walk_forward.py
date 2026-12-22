@@ -53,7 +53,11 @@ def test_fold_behaelt_die_regeln_des_universums(synthetic_md):
     assert fold.coverage.missing_symbols == ["MISSING"]
     assert fold.coverage.unusable_symbols == {"BROKEN": "keine verwertbare Reihe"}
     assert fold.delisting_returns == {data.symbols[1]: 0.0}
-    pd.testing.assert_frame_equal(fold.tradable, tradable.loc[start:end])
+    # Davor liegt der Vorlauf, gewertet wird ab dem Fensterstart.
+    pd.testing.assert_frame_equal(fold.tradable, tradable.loc[:end])
+    assert fold.handel_ab == start.date()
+    assert fold.handelsindex[0] == start
+    assert fold.coverage.actual_start == start.date()
     assert fold.tradable.index.equals(fold.frame.index)
     assert fold.content_hash != data.content_hash
 

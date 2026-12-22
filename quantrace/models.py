@@ -160,6 +160,25 @@ class DataCoverage(BaseModel):
         return einstieg + " — " + "; ".join(teile) + "."
 
 
+def _inhalt_hash(frame: Any) -> str:
+    """Hash über **jeden** Wert, dazu Index und Spalten.
+
+    Bis 2026-12-22 gingen nur Form, Ränder und letzte Zeile ein: 100 Tage in der
+    Mitte geviertelt ergaben denselben Hash (Befund 13). In Zeilenblöcken, damit
+    der Rahmen nicht als Ganzes kopiert wird (bei 2.000 Papieren 550 MB).
+    """
+    import numpy as _np
+
+    digest = hashlib.sha256()
+    digest.update(repr([tuple(map(str, c)) if isinstance(c, tuple) else str(c) for c in frame.columns]).encode())
+    digest.update(_np.asarray(frame.index.values).astype("datetime64[ns]").tobytes())
+    for von in range(0, len(frame), 256):
+        block = frame.iloc[von : von + 256].to_numpy(dtype=float, na_value=_np.nan)
+        # Ein NaN hat viele Bitmuster; gemeint ist immer dasselbe Loch.
+        digest.update(_np.where(_np.isnan(block), _np.nan, block).tobytes())
+    return digest.hexdigest()[:16]
+
+
 class MarketData(BaseModel):
     """OHLCV-Bündel für ein Universum, normalisiert und versioniert.
 
@@ -224,7 +243,19 @@ class MarketData(BaseModel):
     #: durchgehalten, ein Ausscheiden wird verkauft —, und aus einer
     #: NaN-Zelle allein lässt sich die Ursache nicht ablesen.
     tradable: Any | None = Field(default=None, exclude=True)
+    #: Erster Tag, an dem gehandelt und gewertet wird. Der Rahmen darf früher
+    #: beginnen: die Bars davor sind Vorlauf, aus dem Indikatoren rechnen.
+    #: ``None`` heißt „ab dem ersten Bar" (docs/ENTSCHEIDUNGSPRUEFUNG.md, Befund 5).
+    handel_ab: date | None = None
     content_hash: str = ""
+
+    @property
+    def handelsindex(self) -> Any:
+        """Die gewerteten Bars, ohne den Vorlauf."""
+        import pandas as _pd
+
+        index = self.frame.index
+        return index if self.handel_ab is None else index[index >= _pd.Timestamp(self.handel_ab)]
 
     @field_validator("calendar")
     @classmethod
@@ -245,7 +276,7 @@ class MarketData(BaseModel):
         return DataCoverage(
             requested_start=self.start,
             requested_end=self.end,
-            actual_start=self.frame.index[0].date(),
+            actual_start=self.handelsindex[0].date(),
             actual_end=self.frame.index[-1].date(),
             missing_symbols=list(self.missing_symbols),
             unusable_symbols=dict(self.unusable_symbols),
@@ -287,12 +318,7 @@ class MarketData(BaseModel):
 
     def model_post_init(self, __context: Any) -> None:
         if not self.content_hash:
-            digest = hashlib.sha256()
-            digest.update(str(self.frame.shape).encode())
-            digest.update(str(self.frame.index[0]).encode())
-            digest.update(str(self.frame.index[-1]).encode())
-            digest.update(str(self.frame.iloc[-1].to_dict()).encode())
-            object.__setattr__(self, "content_hash", digest.hexdigest()[:16])
+            object.__setattr__(self, "content_hash", _inhalt_hash(self.frame))
 
 
 class StrategySpec(BaseModel):
@@ -395,7 +421,8 @@ class BacktestConfig(BaseModel):
     # einen Pool und wird gleichgewichtet über die gerade aktiven Positionen
     # verteilt (k aktive → je size/k des Kontowerts; k=0 → Cash). Umgeschichtet
     # wird nur, wenn sich die Signal-Mitgliedschaft ändert — dazwischen driften
-    # die Gewichte mit dem Markt. `size_type` ist in diesem Modell ohne Wirkung.
+    # die Gewichte mit dem Markt. Bestehende Positionen werden auch dann nur
+    # angefasst, wenn sie weit genug vom Ziel weg sind, siehe `rebalance_band`. `size_type` ist in diesem Modell ohne Wirkung.
     # "independent": Rollback auf die alte Semantik — jede Spalte backtestet mit
     # dem vollen `cash` als eigenes Konto, Equity = Mittelwert der Sleeves
     # (kein geteiltes Kapital, keine Kapazitäts-Restriktion). Siehe ADR-003.
@@ -405,6 +432,14 @@ class BacktestConfig(BaseModel):
     # In beiden Modellen die investierte Obergrenze: shared hält 1−size als
     # Cash-Puffer (Fees/Slippage), independent nutzt size pro Sleeve-Order.
     size: float = 0.95
+    #: Ab welcher relativen Abweichung vom Zielgewicht eine **bestehende**
+    #: Position nachgezogen wird, wenn sich die Menge der Positionen ändert.
+    #: Ohne Schwelle stellte jedes einzelne Signal alle anderen Positionen neu;
+    #: bei 500 Papieren war das an 99 % der Tage der Fall und machte rund ein
+    #: Drittel des Umschlags aus (docs/ENTSCHEIDUNGSPRUEFUNG.md, Befund 7).
+    #: Eine Regel der Ausführung für **alle** Läufe, kein Suchparameter: wer sie
+    #: je Strategie dreht, sucht mit, ohne dass es als Versuch zählt.
+    rebalance_band: float = Field(0.20, ge=0.0, description="0 = bei jeder Änderung alles neu stellen")
     allow_shorts: bool = False
     freq: str = "1D"
     annualization: int = 252
@@ -426,7 +461,10 @@ class BacktestConfig(BaseModel):
     #: bei der Kostenklasse — zu teuer gerechnet verwirft eine gute Strategie,
     #: zu billig gerechnet gibt eine schlechte frei. Wo der Grund bekannt ist
     #: (Fusion, Uebernahme, freiwilliger Rueckzug), gehoert 0 dorthin, und zwar
-    #: je Symbol ueber ``MarketData.delisting_returns``.
+    #: je Symbol ueber ``MarketData.delisting_returns``. Der Loader traegt sie
+    #: fuer jedes Papier ein, das **ohne** Notlage endet
+    #: (`data_agent.endet_in_notlage`): von 353 Mitgliedern des v3-Universums,
+    #: die verschwanden, waren das 332, fast durchweg Fusionen.
     #: **Warum die -1 ausgeschlossen ist.** Der Abschlag wirkt als Faktor auf
     #: den Kurs, zu dem der Zwangsverkauf fillt; bei -1 ist dieser Kurs null,
     #: und eine Order zum Preis null ist keine Order — vectorbt weist sie ab
@@ -499,6 +537,12 @@ class BacktestConfig(BaseModel):
 
 
 class TradeMetrics(BaseModel):
+    """Gezählt werden **Positionen**, vom ersten Kauf bis zum vollständigen Verkauf.
+
+    Bis 2026-12-22 zählte jeder Teilverkauf als Trade: Buy-and-Hold kam auf
+    53.260, und der Profit-Faktor summierte Renditen ohne Gewicht (Befund 9).
+    """
+
     n_trades: int
     win_rate: float
     avg_trade_return: float

@@ -32,7 +32,7 @@ class DualMomentum(Strategy):
         abs_thr = float(self.params["abs_threshold"])
 
         momentum = close / close.shift(lookback) - 1.0
-        ranks = momentum.rank(axis=1, pct=True)
+        ranks = self.nur_mitglieder(data, momentum).rank(axis=1, pct=True)
 
         in_top = (ranks >= (1.0 - top_q)).fillna(False)
         abs_ok = (momentum > abs_thr).fillna(False)

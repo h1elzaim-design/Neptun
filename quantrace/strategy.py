@@ -36,6 +36,19 @@ class Strategy(ABC):
     def close(data: MarketData) -> pd.DataFrame:
         return close_prices(data)
 
+    @staticmethod
+    def nur_mitglieder(data: MarketData, werte: pd.DataFrame) -> pd.DataFrame:
+        """Werte außerhalb der Mitgliedschaft auf ``NaN``.
+
+        Pflicht vor jedem Vergleich **zwischen** Papieren (Rang, Mittel,
+        Quantil). Der Kursrahmen enthält auch Papiere, die erst später ins
+        Universum kommen; sie mitzuranken hieße, die spätere Auswahl zu kennen.
+        """
+        if data.tradable is None:
+            return werte
+        maske = data.tradable.reindex(index=werte.index, columns=werte.columns)
+        return werte.where(maske.fillna(False).astype(bool))
+
 
 def load_strategy(spec: StrategySpec) -> Strategy:
     """Importiert eine Strategie über ihren class_path und instanziiert sie."""

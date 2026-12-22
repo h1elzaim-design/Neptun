@@ -28,7 +28,7 @@ class CrossSectionalMomentum(Strategy):
 
         momentum = close.shift(skip) / close.shift(lookback) - 1.0
         # rank cross-sectionally per date (axis=1)
-        ranks = momentum.rank(axis=1, pct=True)
+        ranks = self.nur_mitglieder(data, momentum).rank(axis=1, pct=True)
         in_top = (ranks >= (1.0 - top_q)).fillna(False)
         in_top_prev = in_top.shift(1, fill_value=False).astype(bool)
         entries = in_top & ~in_top_prev

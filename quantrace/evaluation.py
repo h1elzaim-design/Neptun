@@ -201,9 +201,9 @@ def split_walk_forward(
       werden Folds ohne ausreichend langes Train-Fenster übersprungen. Die
       zurückgegebene Liste kann daher **weniger** als ``n_folds`` Einträge haben.
     * **Embargo.** Zwischen ``train_end`` und ``test_start`` liegt eine Lücke von
-      ``embargo`` Bars (plus dem ohnehin nötigen 1-Bar-Abstand). So kann ein
-      Indikator mit Lookback L am OOS-Rand nicht aus Train-Preisen berechnet
-      werden — der subtile Boundary-Leak, den ein reiner ``.loc``-Split übrig lässt.
+      ``embargo`` Bars (plus dem ohnehin nötigen 1-Bar-Abstand). Benachbarte Tage
+      teilen sich Kursbewegung und offene Positionen; der Abstand hält die Tage,
+      auf denen gewählt wurde, von denen fern, an denen gemessen wird.
 
     Test-Segmente sind disjunkt und chronologisch. ``test_start`` ist explizit
     im Tupel (nicht aus ``train_end`` abgeleitet), damit die Embargo-Lücke real

@@ -21,7 +21,12 @@ from rich.console import Console
 from rich.table import Table
 
 from quantrace import membership, strategy_registry
-from quantrace.data_agent import close_prices, equal_weight_benchmark, load_universe
+from quantrace.data_agent import (
+    VORLAUF_TAGE,
+    equal_weight_benchmark,
+    gewertete_kurse,
+    load_universe,
+)
 from quantrace.models import BacktestConfig, MarketData, StrategySpec, Timeframe, WalkForwardResult
 from quantrace.sweep import SweepResult
 from quantrace.sweep import sweep as run_sweep
@@ -92,6 +97,11 @@ def _universe_data(universe: str, cfg: dict, start: date, end: date, **extra):
         membership=membership.from_universe_config(cfg),
         **extra,
     )
+
+
+def _laufdaten(universe: str, cfg: dict, start: date, end: date):
+    """Wie `_universe_data`, dazu der Vorlauf, aus dem die Signale rechnen."""
+    return _universe_data(universe, cfg, start, end, vorlauf_tage=VORLAUF_TAGE)
 
 
 def _coverage_melden(md: MarketData) -> None:
@@ -226,7 +236,7 @@ def backtest(
     from quantrace.backtest_runner import equity_points, run_backtest
 
     cfg = _load_universe_yaml(universe)
-    md = _universe_data(universe, cfg, start.date(), end.date())
+    md = _laufdaten(universe, cfg, start.date(), end.date())
 
     if param_json:
         params = _json.loads(param_json)
@@ -246,7 +256,7 @@ def backtest(
         try:
             from quantrace.regime.backtesting import regime_conditioned_metrics
 
-            rm = regime_conditioned_metrics(result.equity_curve, close_prices(md))
+            rm = regime_conditioned_metrics(result.equity_curve, gewertete_kurse(md))
             result = result.model_copy(update={"regime_metrics": rm})
         except Exception as _re:
             logging.getLogger(__name__).warning("regime metrics skipped: %s", _re)
@@ -311,7 +321,7 @@ def sweep(
     import json as _json
 
     cfg = _load_universe_yaml(universe)
-    md = _universe_data(universe, cfg, start.date(), end.date())
+    md = _laufdaten(universe, cfg, start.date(), end.date())
 
     # param_space entweder aus --params JSON oder vordefinierte Defaults
     label, spec = _resolve_spec(strategy, graph_spec, universe, cfg, {})
@@ -496,7 +506,7 @@ def walkforward(
     import json as _json
 
     cfg = _load_universe_yaml(universe)
-    md = _universe_data(universe, cfg, start.date(), end.date())
+    md = _laufdaten(universe, cfg, start.date(), end.date())
 
     label, spec = _resolve_spec(strategy, graph_spec, universe, cfg, {})
     if param_space_json:
@@ -958,7 +968,7 @@ def regime(
 
     # Über Renditen statt über Kurse — ein Kursmittel ist kursgewichtet, nicht
     # gleichgewichtet, und springt bei jedem Mitgliederwechsel (#255).
-    bench = equal_weight_benchmark(close_prices(md))
+    bench = equal_weight_benchmark(gewertete_kurse(md))
     det = RegimeDetector(n_states=n_states, feature_window=feature_window).fit(bench)
     snap = det.current_regime(bench)
     series = det.regime_series(bench)

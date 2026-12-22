@@ -132,6 +132,10 @@ def spread_untergrenze_bps(preis):
     """
     import numpy as np
 
+    # Bekannte Unschärfe: `preis` ist der bereinigte Kurs. Bei Papieren mit
+    # vielen späteren Splits liegt er weit unter dem damaligen, der Boden also zu
+    # hoch (Apple 2005: 35 bps). Im Mittel über v3 macht das 0,1 bis 0,3 bps aus
+    # und verteuert nur; ein eigener Rohkurs-Rahmen kostete 110 MB je Lauf.
     p = np.asarray(preis, dtype=float)
     tick = np.where(p < 1.0, TICK_UNTER_EIN_DOLLAR, TICK_AB_EIN_DOLLAR)
     # Nicht-positive Kurse gibt es im Lesepfad nicht mehr (#322/#324); käme
@@ -139,6 +143,16 @@ def spread_untergrenze_bps(preis):
     with np.errstate(divide="ignore", invalid="ignore"):
         bps = (tick / 2.0) / p * 10_000.0
     return np.where(np.isfinite(bps) & (p > 0), bps, 0.0)
+
+
+#: Erster Tag, an dem NYSE **und** Nasdaq in Cent notierten (Nasdaq zuletzt).
+DEZIMALKURSE_AB = "2001-04-09"
+#: Mindest-Halbspread davor. Notiert wurde meist in 1/16 $; ein halber Tick auf
+#: einem 31-$-Papier sind 10 bps (docs/ENTSCHEIDUNGSPRUEFUNG.md, Befund 10).
+#: **Fest statt je Kurs**, weil der Rahmen bereinigte Kurse trägt: Apple steht
+#: 2000 bei unter 1 $, gehandelt wurde es um 100 $, und 1/16 $ auf den
+#: bereinigten Kurs wären mehrere Prozent Kosten je Seite.
+HALBSPREAD_VOR_DEZIMAL_BPS = 10.0
 
 
 class UnpriceableError(ValueError):
@@ -232,6 +246,8 @@ def resolve_symbol_costs(
 
 
 __all__ = [
+    "DEZIMALKURSE_AB",
+    "HALBSPREAD_VOR_DEZIMAL_BPS",
     "DEFAULT_COSTS_PATH",
     "TICK_AB_EIN_DOLLAR",
     "TICK_UNTER_EIN_DOLLAR",

@@ -3,13 +3,15 @@
 `periods_per_year` steckte als Default `252.0` in acht Statistik-Modulen. Für
 US-Aktien und ETFs stimmt das; für alles, was 24/7 handelt, nicht. Der Fehler
 wäre nicht klein und nicht sichtbar: Sharpe skaliert mit √P, ein Crypto-Sharpe
-mit 252 statt 365 gerechnet sähe um den Faktor
+mit 252 statt 365 gerechnet fiele um den Faktor
 
     √(365/252) ≈ 1.204
 
-**zu gut** aus — und die ganze Disziplin-Schicht darüber (DSR, PBO, Bootstrap,
-Governance-Score) würde diesen Wert präzise weiterverarbeiten. Ein Kandidat
-könnte allein durch die falsche Annualisierung über die 0.70-Schwelle rutschen.
+**zu niedrig** aus, eine gute Strategie scheiterte also zu Unrecht. Umgekehrt
+sähe ein Aktien-Sharpe mit 365 um denselben Faktor zu gut aus. Die ganze
+Disziplin-Schicht darüber (DSR, PBO, Bootstrap, Governance-Score) würde den
+falschen Wert präzise weiterverarbeiten. (Bis 2026-12-22 stand hier die Richtung
+verkehrt herum; gerechnet wurde immer richtig.)
 
 Deshalb ist der Kalender ab hier ein **Datenfeld am Universum**, keine Annahme
 im Rechencode. `data/universes/*.yaml` deklariert ihn, `MarketData` trägt ihn,

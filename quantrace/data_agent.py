@@ -24,6 +24,7 @@ Storage entscheidet lokal vs. R2 allein über Env (QUANTRACE_DATA_LAKE).
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections.abc import Mapping
 from datetime import date, timedelta
@@ -42,6 +43,11 @@ log = logging.getLogger(__name__)
 DEFAULT_CACHE_DIR = storage.DEFAULT_LOCAL_DIR
 _OHLCV = ["open", "high", "low", "close", "volume"]
 
+#: So viele Kalendertage liest ein Lauf vor seinem Start mit, damit Indikatoren
+#: am ersten Handelstag fertig sind. Zwei Jahre decken ein 12-Monats-Signal
+#: samt Glättung. Gehandelt und gewertet wird erst ab dem Start.
+VORLAUF_TAGE = 731
+
 
 def load_universe(
     universe: str,
@@ -56,6 +62,7 @@ def load_universe(
     calendar: str | None = None,
     cost_class: str | None = None,
     membership: Membership | None = None,
+    vorlauf_tage: int = 0,
 ) -> MarketData:
     """Lädt OHLCV für eine Symbolliste und gibt ein normalisiertes MarketData zurück.
 
@@ -75,6 +82,10 @@ def load_universe(
     Schritt hätte ein rekonstituiertes Universum den umgekehrten Fehler des
     Schnappschusses: es handelte Papiere Jahre bevor die Regel sie wählte.
 
+    ``vorlauf_tage`` liest Kurse von vor ``start`` mit, soweit der Lake sie hat.
+    Sie stehen im Rahmen, gehandelt wird ab ``MarketData.handel_ab``. Nur der
+    Bulk-Pfad kennt das.
+
     **Die Reihenfolge ist Absicht:** erst laden und die Datenqualität prüfen,
     dann beschneiden. Andersherum meldete die Qualitätsprüfung jedes
     Nichtmitglied als fehlende Bars — ein Fehler, der keiner ist, und der die
@@ -88,8 +99,16 @@ def load_universe(
     provider = provider or default_provider()
     if provider == "eodhd":
         md, membership = _load_via_bulk(
-            universe, symbols, start, end, timeframe, adjusted, calendar, membership
+            universe, symbols, start, end, timeframe, adjusted, calendar, membership,
+            vorlauf_tage=vorlauf_tage,
         )
+        if md.start < start:
+            # Der Hash beschreibt die Kurse; ab wann gewertet wird, gehört dazu,
+            # sonst trügen zwei verschiedene Läufe dieselbe Kennung.
+            kennung = hashlib.sha256(f"{md.content_hash}|{start}".encode()).hexdigest()[:16]
+            md = md.model_copy(
+                update={"start": start, "handel_ab": start, "content_hash": kennung}
+            )
     elif provider == "tiingo":
         # Eigener Zweig statt „unbekannter Provider": `tiingo` ist kein
         # Tippfehler, sondern ein Rest von vor dem 2026-08-13.
@@ -201,8 +220,9 @@ def _erloes_annahmen(
     umgekehrtem Vorzeichen.
 
     **Nur der widerlegte Fall wird eingetragen.** Wo die Karte schweigt oder
-    zustimmt, bleibt es bei der Vorgabe aus `BacktestConfig` — ein Eintrag hier
-    ist eine Aussage über ein Papier, kein Platzhalter für alle.
+    zustimmt, entscheidet der Kursverlauf vor dem Ende (`endet_in_notlage`): wer
+    ohne Notlage verschwindet, wurde fast immer übernommen und zahlt den letzten
+    Kurs. Die Vorgabe aus `BacktestConfig` bleibt für die Notlagen.
     """
     from quantrace import resolve
 
@@ -221,9 +241,12 @@ def _erloes_annahmen(
     # Anzeigename → Instrument, aber nur für die Symbole, bei denen es eine
     # Rolle spielt. Ein LIST über die ganze Karte für 1.900 Symbole zu filtern,
     # von denen zwanzig abbrechen, wäre Arbeit ohne Frage.
-    kandidaten = {aufgeloest[s]: s for s in abbricht if s in aufgeloest}
+    ohne_notlage = {s: 0.0 for s in abbricht if not endet_in_notlage(close[s])}
+    kandidaten = {
+        aufgeloest[s]: s for s in abbricht if s in aufgeloest and s not in ohne_notlage
+    }
     if not kandidaten:
-        return {}
+        return ohne_notlage
     lebend = resolve.mit_kursen_nach(kandidaten, end)
     if lebend:
         log.info(
@@ -233,7 +256,34 @@ def _erloes_annahmen(
             end,
             ", ".join(sorted(kandidaten[i] for i in lebend)[:10]),
         )
-    return {kandidaten[i]: 0.0 for i in lebend}
+    return {**ohne_notlage, **{kandidaten[i]: 0.0 for i in lebend}}
+
+
+#: Ab hier gilt ein Ende als Notlage: Schluss unter 70 % des 60-Tage-Hochs oder
+#: mehr als die Hälfte verloren in 120 Tagen. Gemessen am v3-Universum
+#: (2026-12-22): 353 Mitglieder verschwanden, 21 davon so, darunter Lehman,
+#: Silicon Valley Bank, First Republic und Winstar. Die übrigen 332 endeten nahe
+#: am Hoch, oft tagelang fast unbewegt am Übernahmepreis. Manche Fusion in einem
+#: Crash landet bei den Notlagen; das rechnet zu vorsichtig, nicht zu günstig.
+NOTLAGE_UNTER_HOCH = 0.70
+NOTLAGE_VERLUST = -0.50
+
+
+def endet_in_notlage(schluss: pd.Series) -> bool:
+    """Sah das Papier zuletzt nach Pleite aus oder nach Übernahme?
+
+    Eine Buchung über ein abgeschlossenes Ereignis, keine Handelsentscheidung:
+    die Strategie erfährt davon nichts. Ohne genügend Kurse gilt die vorsichtige
+    Antwort.
+    """
+    k = schluss.dropna()
+    if len(k) < 20:
+        return True
+    letzter = float(k.iloc[-1])
+    return bool(
+        letzter < NOTLAGE_UNTER_HOCH * float(k.iloc[-60:].max())
+        or letzter / float(k.iloc[-min(120, len(k))]) - 1.0 < NOTLAGE_VERLUST
+    )
 
 
 def _aufloesen(
@@ -360,6 +410,31 @@ def _lesekontext(universe: str, instrumente: list[str], kontext=None, stand=None
     return kontext
 
 
+def _lesebeginn(start: date, end: date, vorlauf_tage: int) -> date:
+    """``start`` minus Vorlauf, begrenzt durch Lake-Beginn, Aktionen und Adjustierungs-Grenze.
+
+    Ein Lauf, der ohne Vorlauf unter die Grenze passt, darf nicht am Vorlauf
+    scheitern; dann wird der Vorlauf kürzer.
+    """
+    from quantrace import bulk_read, resolve
+
+    frueh = start - timedelta(days=vorlauf_tage)
+    beginn = resolve.lake_start()
+    if beginn is not None and frueh < beginn:
+        frueh = beginn
+    # Vor dem ersten Tag mit Splits und Dividenden ist die Reihe roh, und der
+    # Lader bricht dort ab. Der Lake beginnt am 1. Januar 2000, die Aktionen am
+    # ersten Handelstag danach.
+    for prefix in (bulk_read.US_SPLITS_PREFIX, bulk_read.US_DIVIDENDS_PREFIX):
+        ab, _ = bulk_read._actions_window(prefix)
+        if ab is not None and frueh < ab:
+            frueh = ab
+    grenze = bulk_read._max_adjust_window_days()
+    if grenze > 0:
+        frueh = max(frueh, end - timedelta(days=grenze))
+    return min(start, frueh)
+
+
 def _load_via_bulk(
     universe: str,
     symbols: list[str],
@@ -369,6 +444,8 @@ def _load_via_bulk(
     adjusted: bool,
     calendar: str | None = None,
     membership: Membership | None = None,
+    *,
+    vorlauf_tage: int = 0,
 ) -> tuple[MarketData, Membership | None]:
     """Universum aus dem EODHD-Bulk laden — über Schicht 2, nicht über Ticker.
 
@@ -390,6 +467,10 @@ def _load_via_bulk(
         raise ValueError("Der Bulk-Lake führt ausschließlich Tagesdaten.")
 
     aufgeloest, fehlend, membership = _aufloesen(universe, symbols, start, end, membership)
+    # Aufgelöst wird über das Fenster des Laufs, gelesen ab dem Vorlauf: welche
+    # Papiere dazugehören, darf nicht davon abhängen, wie weit zurück man liest.
+    if vorlauf_tage > 0:
+        start = _lesebeginn(start, end, vorlauf_tage)
     if not aufgeloest:
         raise RuntimeError(
             f"Kein Symbol aus {universe} ist im Bulk-Lake für {start}..{end} aufgelöst. "
@@ -692,6 +773,19 @@ def _normalize_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
 def close_prices(md: MarketData) -> pd.DataFrame:
     """Extrahiert die Close-Matrix (Index=Zeit, Spalten=Symbol)."""
     return md.frame.xs("close", level="field", axis=1)
+
+
+def gewertete_kurse(md: MarketData) -> pd.DataFrame:
+    """Schlusskurse nur der Mitglieder, ohne Vorlauf: für jedes Marktmittel.
+
+    ``close_prices`` enthält auch Papiere, die erst später ins Universum kommen.
+    Sie in ein Marktmittel zu nehmen hieße, die spätere Auswahl zu kennen.
+    """
+    close = close_prices(md)
+    if md.tradable is not None:
+        maske = md.tradable.reindex(index=close.index, columns=close.columns)
+        close = close.where(maske.fillna(False).astype(bool))
+    return close.loc[md.handelsindex]
 
 
 def equal_weight_benchmark(close: pd.DataFrame) -> pd.Series:

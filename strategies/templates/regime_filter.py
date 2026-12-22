@@ -50,7 +50,7 @@ class RegimeFilter(Strategy):
 
         # Risk-off-Maske aus dem HMM, auf den Index ausgerichtet, vor dem Warmup
         # bewusst False (nicht blockieren — das Basissignal entscheidet).
-        risk_off = self._risk_off_mask(close)
+        risk_off = self._risk_off_mask(self.nur_mitglieder(data, close))
         allow = (~risk_off).astype(int)
 
         long_now = uptrend.mul(allow, axis=0).astype(bool)
