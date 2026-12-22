@@ -177,7 +177,12 @@ def test_the_default_value_does_not_count_as_explicit():
 
 
 def test_the_wrong_calendar_inflates_sharpe_by_a_fifth():
-    """Die Zahl, um die es geht. Derselbe Return-Pfad, zwei Kalender."""
+    """Die Zahl, um die es geht. Derselbe Return-Pfad, zwei Kalender.
+
+    Richtung: 365 ergibt den **höheren** Wert. Ein Aktien-Sharpe mit 365 wäre um
+    1,204 zu hoch, ein Krypto-Sharpe mit 252 um 0,83 zu **niedrig** (ADR-012,
+    Nachtrag 2026-12-22).
+    """
     from quantrace.stats.sharpe import annualised_sharpe
 
     returns = [0.001, -0.0005, 0.002, 0.0008, -0.001, 0.0015] * 40
