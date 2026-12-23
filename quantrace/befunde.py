@@ -43,6 +43,21 @@ oder eine fehlende Aktion ist, entscheidet der Befund nicht.
 ``akzeptieren``
     Der Befund ist bekannt und harmlos. Er taucht in Berichten nicht mehr auf,
     bleibt aber im Register stehen.
+``niveau``
+    An diesem Tag ist die Bewegung keine Rendite, und wie hoch die echte war,
+    weiß niemand. Sie wird null. Für Stückzahlwechsel in beiden Kursspalten und
+    für Abspaltungen, deren Gegenwert im Feed fehlt.
+``ende``
+    Ab diesem Tag gehören die Zeilen zu einem anderen Papier: das hier wurde
+    übernommen, und unter dem Kürzel läuft etwas Fremdes weiter. Die Reihe endet
+    am Tag davor.
+``dividende``
+    Die Ausschüttung im Feed ist falsch. ``faktor`` rechnet sie um, null streicht
+    sie. Für einen Tag oder einen Abschnitt.
+
+Zwei Papiere in einer Reihe trennt ``verwerfen`` mit ``art: kurs_unter`` oder
+``kurs_ueber`` und einer ``grenze``: im Abschnitt entfallen die Zeilen, deren
+Schlusskurs darunter oder darüber liegt.
 
 Verwandt: #322 · #324 · #327
 """
@@ -50,11 +65,13 @@ Verwandt: #322 · #324 · #327
 from __future__ import annotations
 
 import logging
+from bisect import bisect_left
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import yaml
 
 log = logging.getLogger(__name__)
@@ -72,8 +89,13 @@ DEFAULT_CORRECTIONS_DIR = _REPO_ROOT / "data" / "corrections"
 #: in einen Seitenaufruf.
 DEFAULT_REPORT_PATH = _REPO_ROOT / "reports" / "datenbefunde.json"
 
-#: Die drei Entscheidungen. Mehr braucht es nicht, und weniger reicht nicht.
-ENTSCHEIDUNGEN: tuple[str, ...] = ("verwerfen", "aktion", "akzeptieren")
+#: ``niveau`` und ``ende`` kamen am 2026-12-22 dazu. ``niveau``: beide Kursspalten wechseln an einem Tag die
+#: Stückzahl, oder eine Abspaltung fehlt im Feed. Das behauptet keine Aktion und braucht deshalb keine Quelle, nur
+#: eine Begründung (``data/corrections/README.md``).
+ENTSCHEIDUNGEN: tuple[str, ...] = ("verwerfen", "aktion", "akzeptieren", "niveau", "ende", "dividende")
+
+#: Abschnitte, die ihre Zeilen am Schlusskurs erkennen statt an einem Befund.
+KURSGRENZEN: tuple[str, ...] = ("kurs_unter", "kurs_ueber")
 
 
 @dataclass(frozen=True)
@@ -134,6 +156,8 @@ class Entscheidung:
     art: str = ""
     #: Bei ``aktion``: der Split-Faktor im Tiingo-Sinn (2,0 für einen 2:1-Split).
     faktor: float | None = None
+    #: Bei ``art: kurs_unter`` und ``kurs_ueber``: der Rohkurs, der trennt.
+    grenze: float | None = None
     #: **Pflicht bei ``aktion``.** Woher die Gewissheit kommt — ein Prospekt,
     #: eine Pressemitteilung, ein zweiter Anbieter. Ohne Beleg ist eine
     #: eingetragene Aktion nichts anderes als die Heuristik, die diesen ganzen
@@ -225,7 +249,7 @@ def _entscheidung_aus(eintrag: dict[str, Any], datei: Path) -> Entscheidung:
                 "Ein halboffener Abschnitt waechst mit dem Lake weiter, und "
                 "was er morgen deckt, hat heute niemand angesehen."
             )
-        if not str(eintrag.get("art") or "").strip():
+        if eintrag["was"] != "dividende" and not str(eintrag.get("art") or "").strip():
             # Siehe `Entscheidung.art`: ohne sie gilt der Eintrag auch fuer
             # Auffaelligkeiten, die es beim Eintragen noch nicht gab.
             raise ValueError(
@@ -260,6 +284,26 @@ def _entscheidung_aus(eintrag: dict[str, Any], datei: Path) -> Entscheidung:
                 "'quelle'. Eine eingetragene Corporate Action ohne Beleg ist "
                 "geraten, nur langsamer."
             )
+    if was in ("niveau", "ende") and (not hat_tag or not str(eintrag.get("grund") or "").strip()):
+        raise ValueError(
+            f"{datei.name}: '{was}' fuer {eintrag['code']} gilt fuer genau einen Tag und "
+            "braucht einen 'grund': woran zu sehen ist, dass es kein Absturz war."
+        )
+    if was == "dividende" and (
+        faktor is None or float(faktor) < 0 or not str(eintrag.get("grund") or "").strip()
+    ):
+        raise ValueError(
+            f"{datei.name}: 'dividende' fuer {eintrag['code']} braucht einen 'faktor' "
+            "(null streicht sie) und einen 'grund'."
+        )
+    grenze = eintrag.get("grenze")
+    if (str(eintrag.get("art") or "") in KURSGRENZEN) != (grenze is not None) or (
+        grenze is not None and was != "verwerfen"
+    ):
+        raise ValueError(
+            f"{datei.name}: 'grenze' und 'art: kurs_unter/kurs_ueber' gehoeren zusammen "
+            f"und zu 'verwerfen' ({eintrag['code']})."
+        )
     return Entscheidung(
         code=str(eintrag["code"]),
         was=was,
@@ -268,8 +312,65 @@ def _entscheidung_aus(eintrag: dict[str, Any], datei: Path) -> Entscheidung:
         bis=_als_datum(eintrag["bis"]) if hat_bereich else None,
         art=str(eintrag.get("art") or ""),
         faktor=float(faktor) if faktor is not None else None,
+        grenze=float(grenze) if grenze is not None else None,
         quelle=quelle,
         grund=str(eintrag.get("grund") or ""),
+    )
+
+
+def niveau_zeilen(
+    code: str, tage: list[date], entscheidungen: dict[str, Entscheidung]
+) -> list[int]:
+    """Zeilen, an denen die Reihe laut Register die Stückzahl wechselt.
+
+    Fehlt der eingetragene Tag, etwa weil seine Zeile eine Lücke wurde, gilt die
+    nächste vorhandene Zeile: dort steht der Wechsel dann.
+    """
+    wechsel = [
+        e.tag for e in entscheidungen.values() if e.code == code and e.was == "niveau" and e.tag
+    ]
+    return [i for t in wechsel if 0 < (i := bisect_left(tage, t)) < len(tage)]
+
+
+def fremdes_niveau(
+    code: str, tage: list[date], close: np.ndarray, entscheidungen: dict[str, Entscheidung]
+) -> np.ndarray:
+    """Zeilen, die laut Register zu einem anderen Papier unter demselben Kürzel gehören."""
+    aus = np.zeros(len(tage), dtype=bool)
+    for e in entscheidungen.values():
+        if e.code != code or e.grenze is None or e.von is None or e.bis is None:
+            continue
+        drin = np.array([e.von <= t <= e.bis for t in tage], dtype=bool)
+        aus |= drin & (close < e.grenze if e.art == "kurs_unter" else close > e.grenze)
+    return aus
+
+
+def dividenden_faktor(
+    code: str, tage: list[date], entscheidungen: dict[str, Entscheidung]
+) -> np.ndarray:
+    """Womit das Register die Ausschüttung jedes Tages multipliziert, meist eins."""
+    aus = np.ones(len(tage))
+    for e in entscheidungen.values():
+        if e.code == code and e.was == "dividende" and e.faktor is not None:
+            von, bis = e.tag or e.von, e.tag or e.bis
+            aus[[i for i, t in enumerate(tage) if von and bis and von <= t <= bis]] *= e.faktor
+    return aus
+
+
+def reihe_endet(code: str, entscheidungen: dict[str, Entscheidung]) -> date | None:
+    """Der erste Tag, der laut Register nicht mehr zu diesem Papier gehört."""
+    tage = [e.tag for e in entscheidungen.values() if e.code == code and e.was == "ende" and e.tag]
+    return min(tage) if tage else None
+
+
+def akzeptierte_zeilen(
+    code: str, tage: list[date], entscheidungen: dict[str, Entscheidung]
+) -> np.ndarray:
+    """Maske der Zeilen, die laut Register stehen bleiben."""
+    ja = [e for e in entscheidungen.values() if e.code == code and e.was == "akzeptieren"]
+    return np.array(
+        [any(t == e.tag or (e.von and e.bis and e.von <= t <= e.bis) for e in ja) for t in tage],
+        dtype=bool,
     )
 
 

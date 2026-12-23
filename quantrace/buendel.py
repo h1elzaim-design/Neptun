@@ -551,6 +551,7 @@ _VERARBEITUNG_QUELLEN = (
     "data_agent.py",
     "einheiten.py",
     "invarianten.py",
+    "kursspruenge.py",
     "membership.py",
     "models.py",
     "quality.py",

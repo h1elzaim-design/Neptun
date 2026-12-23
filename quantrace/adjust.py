@@ -149,9 +149,11 @@ def adjust_ohlcv(raw: pd.DataFrame) -> pd.DataFrame:
     # sind in Ordnung.
     #
     # Der Split muss heraus: an einem 2:1-Tag halbiert sich der Kurs ohne jede
-    # Ausschüttung.
+    # Ausschüttung. Verglichen wird je alter Aktie, also **mal** Faktor. Bis zum
+    # 2026-12-22 stand hier geteilt: `EXPE` 2011-12-21 verlor so seine 15,13 $
+    # (Zusammenlegung am selben Tag) und fiel im Backtest um 51 %.
     quote = (div / prev_close).replace([np.inf, -np.inf], np.nan).fillna(0.0)
-    bewegung = ((close / split) / prev_close - 1.0).fillna(0.0)
+    bewegung = ((close * split) / prev_close - 1.0).fillna(0.0)
     widerlegt = (quote > GROSSE_AUSSCHUETTUNG) & ((bewegung + quote) > UNERKLAERT_MAX)
     verworfen: list[Any] = []
     if bool(widerlegt.any()):

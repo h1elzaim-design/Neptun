@@ -60,11 +60,13 @@ from calendar import monthrange
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import pandas as pd
 
-from quantrace import storage
+from quantrace import rohwerte, storage
 from quantrace.bulk_read import EODHD_NULL_PRICE_SENTINEL
 from quantrace.instruments import US_EQUITY_PREFIX
 from quantrace.resolve import DEFAULT_ACTIVE_TOLERANCE_DAYS
@@ -98,6 +100,9 @@ MAX_WINDOW_STALENESS_DAYS = 30
 #: Höchstanteil eines Papiers am Median-Dollarvolumen des Querschnitts.
 #: Begründung und Messwerte an ``ScreenCriteria.max_volume_share``.
 MAX_VOLUME_SHARE = 0.05
+
+#: Dieselbe Grenze für ``true_turnover``, siehe ``zusatzregeln``.
+MAX_VOLUME_SHARE_V4 = 0.15
 
 #: Ab wie vielen zulässigen Papieren die Anteilsgrenze überhaupt gilt.
 #:
@@ -282,6 +287,44 @@ class ScreenCriteria:
     #: kaufbar. ``None`` schaltet die Prüfung ab (Verhalten von v2).
     max_stale_sessions: int | None = None
 
+    # --- v4 (docs/messungen/universum_v4_2026-12-22.md) ----------------------
+    # Alle Stufen sind per Vorgabe aus; aus ihnen folgt dann exakt das
+    # Verhalten von v2 und v3.
+    #: **Kurs und Umsatz des Tages statt des Feeds.** Rang und Schwelle nehmen
+    #: ``rohwerte.kennzahl`` statt ``least(close, adjusted_close) * volume``.
+    #: Das hebt den Nachteil der Dividendenzahler auf (#319), rechnet
+    #: nachgewiesene Zusammenlegungen zurück (Citigroup, AIG, GE) und erkennt
+    #: hochgerechnete Kurse am Preisraster (``BPURQ``, ``HOFF``). Der
+    #: Mindestpreis gilt dann für den **zurückgerechneten** Kurs.
+    true_turnover: bool = False
+    #: Splits je Code für ``true_turnover``. Ohne Angabe liest ``screen`` den
+    #: Split-Feed und die Nachweistabelle selbst.
+    splits: Mapping[str, rohwerte.Splits] | None = field(
+        default=None, compare=False, repr=False
+    )
+    #: **Handelslücken.** So viele Sessions darf ein Papier im Rückblick
+    #: ``gap_lookback_days`` mitten in liquidem Handel fehlen. Eine US-Aktie
+    #: fehlt nie, ein fremdgelistetes Papier an jedem Feiertag seiner Heimat.
+    #: ``None`` schaltet die Prüfung ab.
+    max_liquid_gaps: int | None = None
+    gap_lookback_days: int = 504
+    #: **Segmente statt „genau ein Papier je Kürzel".** Mit der Karte (Code →
+    #: Zeiträume) ist ein wiederverwendetes Kürzel zulässig, wenn alle seine
+    #: Zeilen im Fenster in **einem** Segment liegen. Ohne sie musste der
+    #: Aufrufer solche Kürzel ganz streichen, und mit ihnen Merrill Lynch.
+    segments: Mapping[str, tuple[tuple[date, date], ...]] | None = field(
+        default=None, compare=False, repr=False
+    )
+    #: Von Hand belegte Ausschlüsse mit Zeitraum, für das, was keine Regel
+    #: sieht (der Goldpreis unter ``GC``).
+    exclusions: tuple[rohwerte.Ausschluss, ...] = ()
+    #: Woher ``exclusions`` stammen; steht so im YAML.
+    exclusions_source: str | None = None
+    #: Ob ``allowed_codes`` auch Papiere enthält, die der Katalog **heute**
+    #: außerbörslich führt (``mit_otc_von_heute``). Reine Auskunft fürs YAML,
+    #: gefiltert hat der Aufrufer.
+    include_otc_today: bool = False
+
     def __post_init__(self) -> None:
         if self.lookback_days < 1:
             raise ScreenError("lookback_days muss mindestens 1 sein.")
@@ -309,6 +352,10 @@ class ScreenCriteria:
                 "max_stale_sessions muss mindestens 1 sein (1 = Kurs am letzten "
                 "Querschnitt vor dem Stichtag), oder None für keine Prüfung."
             )
+        if self.max_liquid_gaps is not None and self.max_liquid_gaps < 0:
+            raise ScreenError("max_liquid_gaps ist eine Anzahl, oder None für keine Prüfung.")
+        if self.gap_lookback_days < self.lookback_days:
+            raise ScreenError("gap_lookback_days darf nicht kürzer sein als lookback_days.")
 
     def as_dict(self) -> dict[str, object]:
         """Die Regel als YAML-fähige Abbildung — die Reproduzierbarkeitszusage."""
@@ -331,6 +378,19 @@ class ScreenCriteria:
             regel["dedupe_series"] = True
         if self.max_stale_sessions is not None:
             regel["max_stale_sessions"] = self.max_stale_sessions
+        if self.true_turnover:
+            regel["true_turnover"] = True
+        if self.max_volume_share != MAX_VOLUME_SHARE:
+            regel["max_volume_share"] = self.max_volume_share
+        if self.max_liquid_gaps is not None:
+            regel["max_liquid_gaps"] = self.max_liquid_gaps
+            regel["gap_lookback_days"] = self.gap_lookback_days
+        if self.segments is not None:
+            regel["segment_window"] = True
+        if self.include_otc_today:
+            regel["include_otc_today"] = True
+        if self.exclusions:
+            regel["exclusions"] = self.exclusions_source or f"{len(self.exclusions)} von Hand"
         return regel
 
 
@@ -402,6 +462,8 @@ class ScreenResult:
     duplicates: tuple[tuple[str, str], ...] = ()
     #: Papiere ohne Kurs in den letzten ``max_stale_sessions`` Sessions.
     stale: tuple[str, ...] = ()
+    #: v4: Code → Grund, für alles, was eine der v4-Stufen gestrichen hat.
+    rejected: dict[str, str] = field(default_factory=dict)
 
     @property
     def symbols(self) -> list[str]:
@@ -498,7 +560,16 @@ def _aggregat(tage: list[date]) -> pd.DataFrame:
     """
     if not tage:
         return pd.DataFrame(
-            columns=["code", "exchange", "n_days", "dollar_volume", "last_close", "last_date"]
+            columns=[
+                "code",
+                "exchange",
+                "n_days",
+                "dollar_volume",
+                "last_close",
+                "roh_volume",
+                "first_date",
+                "last_date",
+            ]
         )
 
     pfade = [
@@ -518,6 +589,9 @@ def _aggregat(tage: list[date]) -> pd.DataFrame:
             median(least(close * volume,
                          adjusted_close * volume)) AS dollar_volume,
             arg_max(close, date)                AS last_close,
+            -- Obergrenze des Umsatzes und Beginn der Reihe, nur für v4.
+            median(close * volume)              AS roh_volume,
+            min(date)                           AS first_date,
             -- Für `max_stale_sessions` (v3). Dieselbe Gültigkeit wie oben:
             -- ein Tag mit Sentinel-Kurs ist kein Handelstag.
             max(date)                           AS last_date
@@ -538,6 +612,264 @@ def _aggregat(tage: list[date]) -> pd.DataFrame:
         ) from exc
     finally:
         con.close()
+
+
+def _fenster_zeilen(tage: list[date], codes: list[str], spalten: str) -> pd.DataFrame:
+    """Rohzeilen weniger Papiere mit gültigem Schlusskurs."""
+    pfade = [
+        storage.cache_path(f"{US_EQUITY_PREFIX}/date={t.isoformat()}/*.parquet")
+        for t in tage
+    ]
+    platzhalter = ",".join(["?"] * len(pfade))
+    con = storage._duckdb_conn()
+    try:
+        con.register("gesucht", pd.DataFrame({"code": codes}))
+        return con.execute(
+            f"""
+            SELECT code, CAST(date AS TIMESTAMP) AS date, {spalten}
+            FROM read_parquet([{platzhalter}], union_by_name=true)
+            JOIN gesucht USING (code)
+            WHERE close IS NOT NULL AND volume IS NOT NULL AND close > 0
+              AND close != ?
+            """,
+            [*pfade, _EODHD_NULL_PRICE_SENTINEL],
+        ).df()
+    except Exception as exc:
+        raise ScreenError(f"Zeilen für {tage[0]}..{tage[-1]} nicht lesbar: {exc}") from exc
+    finally:
+        con.close()
+
+
+#: ``true_turnover`` hebt einen Umsatz höchstens um den nachgewiesenen
+#: Zusammenlegungsfaktor. Papiere unter diesem Bruchteil der Schwelle werden
+#: nicht gerechnet: sie bräuchten einen Faktor über 100.
+_VORAUSWAHL = 0.01
+
+
+def _rohwerte_anwenden(
+    agg: pd.DataFrame,
+    tage: list[date],
+    criteria: ScreenCriteria,
+    abgelehnt: dict[str, str],
+) -> tuple[pd.DataFrame, dict[str, int]]:
+    """``dollar_volume`` und ``last_close`` durch die Werte des Tages ersetzen."""
+    stufen: dict[str, int] = {}
+    vorher = len(agg)
+    agg = agg[agg["roh_volume"] >= _VORAUSWAHL * criteria.min_dollar_volume].copy()
+    stufen["Umsatz weit unter der Schwelle"] = vorher - len(agg)
+    if agg.empty:
+        return agg, stufen
+    codes = [str(c) for c in agg["code"]]
+    splits = criteria.splits if criteria.splits is not None else splits_laden(codes)
+    zeilen = _fenster_zeilen(tage, codes, "close, adjusted_close, volume")
+    # Dieselbe Gültigkeit wie in `_aggregat`.
+    adj = zeilen["adjusted_close"]
+    zeilen = zeilen[(adj > 0) & (adj != _EODHD_NULL_PRICE_SENTINEL)].sort_values(
+        ["code", "date"]
+    )
+    kurs: dict[str, float] = {}
+    umsatz: dict[str, float] = {}
+    for code, g in zeilen.groupby("code", sort=False):
+        k = rohwerte.kennzahl(
+            g["date"].to_numpy("datetime64[ns]"),
+            g["close"].to_numpy(float),
+            g["adjusted_close"].to_numpy(float),
+            g["volume"].to_numpy(float),
+            splits=splits.get(str(code), rohwerte.KEINE_SPLITS),
+            min_price=criteria.min_price,
+        )
+        kurs[str(code)], umsatz[str(code)] = k.kurs, k.umsatz
+        if k.kurs < criteria.min_price:
+            abgelehnt[str(code)] = (
+                f"wahrer Kurs unter {criteria.min_price:g} $"
+                if np.isinf(k.rasterfaktor)
+                else f"wahrer Kurs {k.kurs:.2f} $ (Raster {k.rasterfaktor:g})"
+            )
+    namen = agg["code"].astype(str)
+    agg["last_close"] = namen.map(kurs)
+    agg["dollar_volume"] = namen.map(umsatz)
+    vorher = len(agg)
+    agg = agg[agg["last_close"] >= criteria.min_price]
+    stufen[f"zurückgerechneter Kurs unter {criteria.min_price:g} $"] = vorher - len(agg)
+    return agg, stufen
+
+
+#: Je Zusammenlegung des Feeds, ob die Stückzahl davor mitgerechnet wurde.
+#: Gemessen von ``scripts/messe_split_stueckzahl.py``.
+STUECKZAHL_NACHWEIS = (
+    Path(__file__).resolve().parent.parent
+    / "config"
+    / "data_sources"
+    / "split_stueckzahl.csv"
+)
+
+
+def splits_laden(codes: list[str] | None = None) -> dict[str, rohwerte.Splits]:
+    """Split-Feed und Nachweistabelle als ``rohwerte.Splits`` je Code.
+
+    Der Feed reicht über den Stichtag hinaus. Warum das hier richtig ist,
+    steht in ``quantrace.rohwerte``.
+    """
+    from quantrace.bulk_read import _konsolidierte_tage, _read_actions
+    from quantrace.instruments import US_SPLITS_PREFIX
+    from quantrace.providers.eodhd import parse_split_ratio
+
+    if not codes:
+        return {}
+    tage = storage.list_day_partitions(US_SPLITS_PREFIX)
+    # Die Zusammenfassung endet oft ein paar Tage vor dem Feed. In einem Stück
+    # gelesen fiele der Leser dann auf Tausende Einzelabrufe zurück.
+    bis = max(_konsolidierte_tage(US_SPLITS_PREFIX) or tage[-1:], default=None)
+    gesucht = sorted(set(codes))
+    stuecke = [
+        _read_actions(US_SPLITS_PREFIX, gesucht, teil[0], teil[-1])
+        for teil in ([t for t in tage if t <= bis], [t for t in tage if t > bis])
+        if teil
+    ]
+    roh = pd.concat(stuecke, ignore_index=True) if stuecke else pd.DataFrame()
+    if any("split" not in s.columns for s in stuecke):
+        roh = pd.DataFrame()
+    # Der Leser meldet einen unlesbaren Feed nur im Log und gibt einen Rahmen
+    # **ohne Spalten** zurück. Hier wäre das eine andere Auswahl, die gesund
+    # aussieht: am 2026-12-22 lief so ein ganzer Probelauf ohne Splits.
+    if "split" not in roh.columns:
+        raise ScreenError("Der Split-Feed ist nicht lesbar oder leer, true_turnover braucht ihn.")
+    if roh.empty:
+        return {}
+    df = pd.DataFrame(
+        {
+            "code": roh["code"].astype(str),
+            "date": pd.to_datetime(roh["date"]).dt.normalize(),
+            "faktor": pd.to_numeric(roh["split"].map(parse_split_ratio), errors="coerce"),
+        }
+    )
+    df = df[np.isfinite(df["faktor"]) & (df["faktor"] > 0) & (df["faktor"] != 1)]
+    df = df.drop_duplicates(["code", "date"]).sort_values(["code", "date"])
+    nachweis: dict[tuple[str, str], str] = {}
+    if STUECKZAHL_NACHWEIS.exists():
+        n = pd.read_csv(STUECKZAHL_NACHWEIS, comment="#", keep_default_na=False)
+        nachweis = {
+            (str(c), str(d)): str(m)
+            for c, d, m in zip(n["code"], n["date"], n["modus"], strict=True)
+        }
+    return {
+        str(code): rohwerte.Splits(
+            tage=g["date"].to_numpy("datetime64[ns]"),
+            faktoren=g["faktor"].to_numpy(float),
+            nachweis=tuple(
+                nachweis.get((str(code), d.date().isoformat())) for d in g["date"]
+            ),
+        )
+        for code, g in df.groupby("code")
+    }
+
+
+#: Fünf Buchstaben mit F oder Y am Ende: die FINRA-Schreibweise für
+#: ausländische Aktien und ADRs im Freiverkehr (``NSRGY``, ``BYDDF``).
+_AUSLAND_OTC = re.compile(r"[A-Z]{4}[FY]")
+
+
+def mit_otc_von_heute(regulaer: frozenset[str], alle: frozenset[str]) -> frozenset[str]:
+    """Die Börsenfrage ohne den Blick auf den Handelsplatz von heute.
+
+    Der Katalog kennt je Papier nur den **letzten** Handelsplatz. Wer an der
+    NYSE groß war und später im Freiverkehr endete, fällt durch den
+    Börsenfilter, und zwar rückwirkend für alle Jahre: Wyeth, BellSouth,
+    Washington Mutual, SVB. Das ist Survivorship-Bias durch die Hintertür.
+
+    ``alle`` ist die Katalogauskunft ohne Börsenfilter. Heraus bleiben daraus
+    die Kürzel, deren Form ein ausländisches Papier im Freiverkehr anzeigt.
+    """
+    return regulaer | {c for c in alle if not _AUSLAND_OTC.fullmatch(c)}
+
+
+#: Von Hand belegte Ausschlüsse für ``ScreenCriteria.exclusions``.
+AUSSCHLUSSLISTE = "config/data_sources/universum_ausschluss.yaml"
+
+
+def zusatzregeln(regel: Mapping[str, Any]) -> dict[str, Any]:
+    """Die v4-Schlüssel einer YAML-Regel als Argumente für ``ScreenCriteria``.
+
+    Fehlt ein Schlüssel, bleibt die Stufe aus. Liest Karte und Ausschlussliste
+    nur, wenn die Regel sie verlangt.
+    """
+    out: dict[str, Any] = {}
+    if regel.get("true_turnover"):
+        out["true_turnover"] = True
+        # Der Nenner der Anteilsgrenze zählt hier nur zulässige US-Aktien mit
+        # echtem Umsatz und ist deshalb kleiner. An der alten 5-%-Grenze fielen
+        # AAPL (8,4 % am 2013-01-03), TSLA und NVDA (10,4 % am 2024-07-03).
+        out["max_volume_share"] = regel.get("max_volume_share") or MAX_VOLUME_SHARE_V4
+    if regel.get("max_liquid_gaps") is not None:
+        out["max_liquid_gaps"] = int(regel["max_liquid_gaps"])
+        if regel.get("gap_lookback_days"):
+            out["gap_lookback_days"] = int(regel["gap_lookback_days"])
+    if regel.get("segment_window"):
+        segmente = segmente_laden()
+        if not segmente:
+            raise ScreenError("segment_window braucht die Karte (Schicht 2), sie ist leer.")
+        out["segments"] = segmente
+    if regel.get("include_otc_today"):
+        out["include_otc_today"] = True
+    if regel.get("exclusions"):
+        import yaml
+
+        pfad = Path(__file__).resolve().parent.parent / AUSSCHLUSSLISTE
+        try:
+            liste = rohwerte.ausschluesse_lesen(yaml.safe_load(pfad.read_text("utf-8")) or {})
+        except (OSError, ValueError) as exc:
+            raise ScreenError(f"Ausschlussliste nicht lesbar: {exc}") from exc
+        out["exclusions"] = liste
+        out["exclusions_source"] = AUSSCHLUSSLISTE
+    return out
+
+
+def segmente_laden() -> dict[str, tuple[tuple[date, date], ...]]:
+    """Zeiträume je Kürzel aus der Karte (Schicht 2), für ``segments``.
+
+    Die Karte beginnt am ``resolve.lake_start()``, Schicht 1 reicht weiter
+    zurück. Ein Segment, das dort beginnt, gilt deshalb als nach links offen;
+    sonst fiele am ersten Stichtag jedes Papier durch.
+    """
+    from quantrace import resolve
+
+    df = resolve.read_manifest()
+    if df.empty:
+        return {}
+    erst = pd.to_datetime(df["first"]).dt.date
+    letzt = pd.to_datetime(df["last"]).dt.date
+    anfang = min(erst)
+    out: dict[str, list[tuple[date, date]]] = {}
+    for c, a, b in zip(df["code"].astype(str).str.upper(), erst, letzt, strict=True):
+        out.setdefault(c, []).append((date.min if a == anfang else a, b))
+    return {c: tuple(sorted(v)) for c, v in out.items()}
+
+
+def _segment_wechsel(
+    agg: pd.DataFrame, segmente: Mapping[str, tuple[tuple[date, date], ...]]
+) -> list[str]:
+    """Codes, deren Fensterzeilen nicht in genau einem Segment liegen.
+
+    Codes ohne Karte fallen mit heraus: ohne Segment fände der Backtest für
+    sie keine Kurse.
+    """
+    erst = pd.to_datetime(agg["first_date"]).dt.date
+    letzt = pd.to_datetime(agg["last_date"]).dt.date
+    return [
+        str(c)
+        for c, a, b in zip(agg["code"], erst, letzt, strict=True)
+        if not any(von <= a and b <= bis for von, bis in segmente.get(str(c).upper(), ()))
+    ]
+
+
+def _umsatz_je_tag(tage: list[date], codes: list[str]) -> pd.DataFrame:
+    """Session × Code: ``close * volume``, ``NaN`` ohne Zeile."""
+    if not codes:
+        return pd.DataFrame()
+    z = _fenster_zeilen(tage, codes, "close * volume AS umsatz")
+    return z.pivot_table(index="date", columns="code", values="umsatz", aggfunc="max").reindex(
+        pd.DatetimeIndex(tage)
+    )
 
 
 def _gleiche_zeilen(tage: list[date], codes: list[str]) -> pd.DataFrame:
@@ -897,6 +1229,17 @@ def screen(
     agg = agg[agg["last_close"] >= criteria.min_price]
     trichter[f"Kurs unter {criteria.min_price:g} $"] = vorher - len(agg)
 
+    abgelehnt: dict[str, str] = {}
+    if criteria.true_turnover:
+        # Der Katalog filtert hier **vor** der Rechnung: sie liest Zeilen je
+        # Papier, und Zehntausende unzulässige kosteten nur Speicher.
+        if criteria.allowed_codes is not None:
+            vorher = len(agg)
+            agg = agg[agg["code"].astype(str).str.upper().isin(criteria.allowed_codes)]
+            trichter["nicht im Katalog (Börse/Währung/Art)"] = vorher - len(agg)
+        agg, stufen = _rohwerte_anwenden(agg, tage, criteria, abgelehnt)
+        trichter.update(stufen)
+
     vorher = len(agg)
     agg = agg[agg["dollar_volume"] >= criteria.min_dollar_volume]
     trichter[f"Dollarvolumen unter {criteria.min_dollar_volume:,.0f} $"] = vorher - len(agg)
@@ -921,7 +1264,7 @@ def screen(
                 f"Umsatzanteil über {criteria.max_volume_share:.0%} des Querschnitts"
             ] = vorher - len(agg)
 
-    if criteria.allowed_codes is not None:
+    if criteria.allowed_codes is not None and not criteria.true_turnover:
         # **Vor dem Rang, nicht danach.** Hinterher zu streichen liesse Lücken
         # im Korb: 500 angefordert, 480 geliefert. Die Plätze gehören an die
         # nächstliquiden zulässigen Papiere.
@@ -945,12 +1288,48 @@ def screen(
             f"kein Kurs in den letzten {criteria.max_stale_sessions} Sessions"
         ] = len(veraltet)
 
+    # --- v4 -----------------------------------------------------------------
+    if criteria.exclusions:
+        gesperrt = {
+            a.code: a.grund for a in criteria.exclusions if a.gilt(criteria.as_of)
+        }
+        treffer = agg["code"].astype(str).str.upper().map(gesperrt)
+        abgelehnt.update(
+            {str(c): str(g) for c, g in zip(agg["code"], treffer, strict=True) if pd.notna(g)}
+        )
+        trichter["von Hand ausgeschlossen (mit Beleg)"] = int(treffer.notna().sum())
+        agg = agg[treffer.isna()]
+
+    if criteria.segments is not None:
+        fremd = _segment_wechsel(agg, criteria.segments)
+        abgelehnt.update(dict.fromkeys(fremd, "Kürzel wechselt im Fenster das Papier"))
+        trichter["Kürzel wechselt im Fenster das Papier"] = len(fremd)
+        agg = agg[~agg["code"].astype(str).isin(fremd)]
+
+    if criteria.max_liquid_gaps is not None:
+        rueckblick = _fenster(criteria.as_of, criteria.gap_lookback_days, day_partitions)
+        luecken = rohwerte.liquide_luecken(
+            _umsatz_je_tag(rueckblick, [str(c) for c in agg["code"]])
+        )
+        zuviel = luecken[luecken > criteria.max_liquid_gaps]
+        abgelehnt.update({str(c): f"{int(n)} Handelslücken" for c, n in zuviel.items()})
+        trichter[
+            f"mehr als {criteria.max_liquid_gaps} Lücken in {len(rueckblick)} Sessions"
+        ] = len(zuviel)
+        agg = agg[~agg["code"].astype(str).isin(set(zuviel.index))]
+
     doppelt: list[tuple[str, str]] = []
     if criteria.dedupe_series:
         agg, doppelt = _doppelte_streichen(agg, tage, criteria.series_last)
         trichter["doppelte Zeitreihe (Umbenennung)"] = len(doppelt)
 
-    agg = agg.sort_values("dollar_volume", ascending=False).reset_index(drop=True)
+    if criteria.true_turnover:
+        # Gleichstand nach Code auflösen. Ohne das entscheidet die Reihenfolge
+        # der Zeilen: v2 führt am 2014-07-03 auf Rang 500 mal DISCA, mal WBD.
+        agg = agg.sort_values(["dollar_volume", "code"], ascending=[False, True])
+        agg = agg.reset_index(drop=True)
+    else:
+        agg = agg.sort_values("dollar_volume", ascending=False).reset_index(drop=True)
     trichter["zulässig"] = len(agg)
 
     if criteria.rank_from > 1:
@@ -985,6 +1364,7 @@ def screen(
         survivorship=beleg,
         duplicates=tuple(doppelt),
         stale=tuple(veraltet),
+        rejected=abgelehnt,
     )
 
 # ---------------------------------------------------------------------------
@@ -1084,6 +1464,8 @@ class ReconstitutionPeriod:
     #: Wie ``ScreenResult.duplicates`` / ``.stale`` — leer in v2.
     duplicates: tuple[tuple[str, str], ...] = ()
     stale: tuple[str, ...] = ()
+    #: Wie ``ScreenResult.rejected`` — leer bis v3.
+    rejected: dict[str, str] = field(default_factory=dict)
 
     @property
     def n_symbols(self) -> int:
@@ -1313,6 +1695,7 @@ def reconstitute(
                 funnel=dict(res.funnel),
                 duplicates=res.duplicates,
                 stale=res.stale,
+                rejected=res.rejected,
             )
         )
         vorher = jetzt
@@ -1363,5 +1746,9 @@ __all__ = [
     "membership_from",
     "parse_rebalance",
     "reconstitute",
+    "mit_otc_von_heute",
     "screen",
+    "segmente_laden",
+    "splits_laden",
+    "zusatzregeln",
 ]

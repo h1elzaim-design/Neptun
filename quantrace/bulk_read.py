@@ -46,11 +46,21 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
-from quantrace import storage
+from quantrace import kursspruenge, storage
 from quantrace.adjust import UnadjustableActionError, adjust_ohlcv
-from quantrace.befunde import Befund, entscheidung_fuer, lade_entscheidungen
+from quantrace.befunde import (
+    Befund,
+    akzeptierte_zeilen,
+    dividenden_faktor,
+    entscheidung_fuer,
+    fremdes_niveau,
+    lade_entscheidungen,
+    niveau_zeilen,
+    reihe_endet,
+)
 from quantrace.einheiten import AUSSCHLAG, faktorkurve, klassifiziere
 from quantrace.instruments import US_DIVIDENDS_PREFIX, US_SPLITS_PREFIX
 from quantrace.invarianten import MAX_JE_INVARIANTE
@@ -421,11 +431,36 @@ def _read_actions(prefix: str, codes: list[str], start: date, end: date) -> pd.D
     # Achtzigfache an Daten kostete nur das Zweieinhalbfache an Zeit, also
     # dominiert der Fixkostenblock. Latenz faellt mit der Zahl der Anfragen,
     # nicht mit der Bandbreite; mehr Mbit/s helfen hier nicht.
-    aus_zusammenfassung = _aus_konsolidiert(prefix, codes, start, end, set(im_fenster))
-    if aus_zusammenfassung is not None:
-        return aus_zusammenfassung
+    #
+    # **Fehlen ihr einzelne Tage, kommen nur die aus den Partitionen dazu.** Splits
+    # werden bis zum Ende des Feeds gelesen, die Zusammenfassung endet mit den Kursen.
+    # Vier Tage Rückstand hiessen sonst 6.713 GETs je Block, fünf Minuten statt
+    # Sekunden (gemessen am 2026-12-23).
+    zusammen: pd.DataFrame | None = None
+    gedeckt = set(im_fenster) & (_konsolidierte_tage(prefix) or set())
+    if gedeckt:
+        zusammen = _aus_konsolidiert(prefix, codes, start, end, gedeckt)
+    if zusammen is not None:
+        im_fenster = [d for d in im_fenster if d not in gedeckt]
+        if not im_fenster:
+            return zusammen
+        # Nur Tage aus der Tagesliste, sonst zählte ein nachgelesener Tag doppelt.
+        zusammen = zusammen[pd.to_datetime(zusammen["date"]).dt.date.isin(gedeckt)]
+    einzeln = _aus_partitionen(prefix, codes, im_fenster)
+    if zusammen is None or zusammen.empty:
+        return einzeln if zusammen is None or not einzeln.empty else zusammen
+    if einzeln.empty:
+        return zusammen
+    # Beide Quellen können den Tag als Text oder als Datum führen.
+    return pd.concat(
+        [t.assign(date=pd.to_datetime(t["date"])) for t in (zusammen, einzeln)],
+        ignore_index=True,
+    )
 
-    pfade = [storage.cache_path(f"{prefix}/date={d.isoformat()}/data.parquet") for d in im_fenster]
+
+def _aus_partitionen(prefix: str, codes: list[str], tage: Sequence[date]) -> pd.DataFrame:
+    """Die Actions dieser Tage aus den Tagespartitionen, ein GET je Tag."""
+    pfade = [storage.cache_path(f"{prefix}/date={d.isoformat()}/data.parquet") for d in tage]
     con = storage._duckdb_conn()
     try:
         dateien = ",".join(["?"] * len(pfade))
@@ -701,6 +736,11 @@ def read_instruments(
         return prices, Adjustment(status="skipped")
 
     codes = sorted({str(c) for c in prices["code"].dropna().unique()})
+    s_von, s_bis = _actions_window(US_SPLITS_PREFIX)
+    d_von, d_bis = _actions_window(US_DIVIDENDS_PREFIX)
+    # Splits bis zum Ende des Feeds, nicht bis zum Ende des Fensters: ohne die
+    # späteren blieben die Ausschüttungen auf heutiger Stückzahl.
+    splits_bis = max(end, s_bis) if s_bis else end
     # Beide Feeds parallel statt seriell: zwei unabhängige R2-Reads, die sich
     # nicht in die Quere kommen — seriell war das genau die Verdopplung, die
     # ein grenzwertiges Fenster über die 30s kippte.
@@ -708,16 +748,13 @@ def read_instruments(
     # zwei Threads zugleich betreten, und ohne Kopie sähe der Pool keinen.
     with ThreadPoolExecutor(max_workers=2) as pool:
         f_splits = pool.submit(
-            contextvars.copy_context().run, _read_actions, US_SPLITS_PREFIX, codes, start, end
+            contextvars.copy_context().run, _read_actions, US_SPLITS_PREFIX, codes, start, splits_bis
         )
         f_divs = pool.submit(
             contextvars.copy_context().run, _read_actions, US_DIVIDENDS_PREFIX, codes, start, end
         )
         splits = f_splits.result()
         divs = f_divs.result()
-
-    s_von, s_bis = _actions_window(US_SPLITS_PREFIX)
-    d_von, d_bis = _actions_window(US_DIVIDENDS_PREFIX)
 
     if s_von is None and d_von is None:
         # Kein einziger Actions-Tag im Lake. Roh zurückgeben — und es sagen.
@@ -741,7 +778,7 @@ def read_instruments(
         covered_to=bis,
         requested_from=start,
         requested_to=end,
-        n_splits=int(len(splits)),
+        n_splits=int((pd.to_datetime(splits["date"]).dt.date <= end).sum()) if len(splits) else 0,
         n_dividends=int(len(divs)),
         unadjustable=unadjustierbar,
     )
@@ -940,6 +977,12 @@ def _apply_actions(
             tag = pd.to_datetime(row.date).date()
             split_map[(str(row.code), tag)] = faktor
 
+    # Der unveränderte Feed je Papier: mit ihm hat der Anbieter die Ausschüttungen
+    # umgerechnet. `split_map` bekommt weiter unten noch Einträge des Registers.
+    feed_splits: dict[str, dict[date, float]] = {}
+    for (code, tag), faktor in split_map.items():
+        feed_splits.setdefault(code, {})[tag] = faktor
+
     div_map: dict[tuple[str, date], float] = {}
     if not divs.empty and "dividend" in divs.columns:
         for row in divs.itertuples(index=False):
@@ -963,6 +1006,10 @@ def _apply_actions(
     #: Alles, was auffiel — ohne Urteil darüber, was es bedeutet (#327).
     #: Der Lesepfad **meldet**; entschieden wird in `data/corrections/`.
     befunde: list[Befund] = []
+    #: Fremde Zeilen und berichtigte Splits je Instrument
+    #: (`quantrace/kursspruenge.py`).
+    fremd_raus: dict[str, int] = {}
+    splits_berichtigt: dict[str, int] = {}
 
     # Die Entscheidungen werden einmal gelesen, nicht je Instrument: es sind
     # Dutzende Einträge, und ein YAML-Read je Papier wäre bei 1.934 Papieren
@@ -971,6 +1018,25 @@ def _apply_actions(
     for instrument, teil in prices.groupby("instrument", sort=True):
         teil = teil.sort_values("date").reset_index(drop=True)
         code = str(teil["code"].iloc[0])
+
+        # Nur wo es davor Zeilen gibt: wird das Kürzel später neu vergeben, ist
+        # das ein eigenes Instrument und bleibt.
+        schluss = reihe_endet(code, entscheidungen)
+        if schluss is not None and teil["date"].iloc[0] < schluss:
+            danach = teil["date"] >= schluss
+            entschieden_raus[str(instrument)] = int(danach.sum())
+            teil = teil.loc[~danach].reset_index(drop=True)
+
+        fremdes = fremdes_niveau(
+            code, list(teil["date"]), teil["close"].to_numpy(dtype=float), entscheidungen
+        )
+        if fremdes.any():
+            entschieden_raus[str(instrument)] = entschieden_raus.get(str(instrument), 0) + int(
+                fremdes.sum()
+            )
+            teil = teil.loc[~fremdes].reset_index(drop=True)
+            if teil.empty:
+                continue
 
         # **Zeilen auf falscher Stückzahl fliegen raus, bevor adjustiert
         # wird** (#324). `AAPL` fällt am 2003-01-07 um 98,2 % und steigt am
@@ -1050,7 +1116,14 @@ def _apply_actions(
                 # **Entschiedenes hat Vorrang vor Automatik.** Ein Eintrag in
                 # `data/corrections/` ist von jemandem angesehen worden; die
                 # Klassifikation ist es nicht.
-                schlecht = (k["art"] == AUSSCHLAG).to_numpy(copy=True)
+                #
+                # Ein langer Ausschlag ist kein Ausrutscher, sondern eine Zeit auf
+                # anderer Stückzahl (``FTI`` 2004 bis 2006, 682 Tage). Seine Kurse
+                # stimmen untereinander, und die beiden Kanten berichtigt
+                # `kursspruenge.pruefe_splits`.
+                schlecht = (
+                    (k["art"] == AUSSCHLAG) & (k["seg_laenge"] <= kursspruenge.AUSSCHLAG_HOECHSTENS)
+                ).to_numpy(copy=True)
                 # **Woher eine verworfene Zeile kommt, gehört in die Meldung.**
                 # Sonst steht dort „auf falscher Stückzahl (#324)" über Zeilen,
                 # die ein Mensch im Register entschieden hat — und die Suche
@@ -1103,6 +1176,51 @@ def _apply_actions(
                     teil = teil.loc[~schlecht].reset_index(drop=True)
                     if teil.empty:
                         continue
+        fremd = kursspruenge.fremde_zeilen(
+            teil["close"].to_numpy(dtype=float),
+            teil["volume"].to_numpy(dtype=float) if "volume" in teil.columns else None,
+        )
+        if fremd.any() and any(e.code == code for e in entscheidungen.values()):
+            # `akzeptieren` heisst: jemand hat hingesehen, die Zeile bleibt.
+            fremd &= ~akzeptierte_zeilen(code, list(teil["date"]), entscheidungen)
+        if fremd.any():
+            fremd_raus[str(instrument)] = int(fremd.sum())
+            teil = teil.loc[~fremd].reset_index(drop=True)
+            if teil.empty:
+                continue
+        tage = list(teil["date"])
+        close_werte = teil["close"].to_numpy(dtype=float)
+        adjusted = (
+            teil["adjusted_close"].to_numpy(dtype=float)
+            if "adjusted_close" in teil.columns
+            else None
+        )
+        dividenden = kursspruenge.dividenden_je_damaliger_aktie(
+            close_werte,
+            adjusted,
+            np.array([div_map.get((code, d), 0.0) for d in tage], dtype=float),
+            np.array([split_map.get((code, d), 1.0) for d in tage], dtype=float),
+            kursspruenge.spaetere_splits(tage, feed_splits.get(code, {})),
+        ) * dividenden_faktor(code, tage, entscheidungen)
+        geprueft = kursspruenge.pruefe_splits(
+            close_werte,
+            adjusted,
+            np.array([split_map.get((code, d), 1.0) for d in tage], dtype=float),
+            dividenden,
+            np.array([f"{code}@{d.isoformat()}" in entscheidungen for d in tage], dtype=bool),
+        )
+        # Was ein Mensch entschieden hat, geht vor: `aktion` steht schon in
+        # `split_map`, `akzeptieren` lässt den Tag, wie er ist. `niveau` heisst:
+        # seine Rendite ist unbekannt und wird null.
+        eingriffe = len(geprueft.eingriffe)
+        for i in niveau_zeilen(code, tage, entscheidungen):
+            if i and close_werte[i] > 0 and close_werte[i - 1] > 0:
+                geprueft.split[i] = close_werte[i - 1] / close_werte[i]
+                dividenden[i] = 0.0
+                eingriffe += 1
+        if eingriffe:
+            splits_berichtigt[str(instrument)] = eingriffe
+
         idx = pd.DatetimeIndex(pd.to_datetime(teil["date"]))
         # `.to_numpy()` ist hier Pflicht, nicht Stil: mit einem expliziten
         # `index` reindiziert pandas übergebene Series auf diesen Index — die
@@ -1128,8 +1246,8 @@ def _apply_actions(
                 "high": teil["high"].astype(float).to_numpy(),
                 "low": teil["low"].astype(float).to_numpy(),
                 "close": teil["close"].astype(float).to_numpy(),
-                "splitFactor": [split_map.get((code, d), 1.0) for d in teil["date"]],
-                "divCash": [div_map.get((code, d), 0.0) for d in teil["date"]],
+                "splitFactor": geprueft.split,
+                "divCash": dividenden,
             },
             index=idx,
         )
@@ -1163,6 +1281,15 @@ def _apply_actions(
             len(einheiten_raus),
             sum(einheiten_raus.values()),
             ", ".join(f"{i}: {n}" for i, n in sorted(einheiten_raus.items())[:10]),
+        )
+    if fremd_raus or splits_berichtigt:
+        log.info(
+            "Kurssprünge ohne Handel dahinter: %d Zeilen in %d Instrumenten als Lücke "
+            "gelesen, %d Splits in %d Instrumenten am Kurs berichtigt.",
+            sum(fremd_raus.values()),
+            len(fremd_raus),
+            sum(splits_berichtigt.values()),
+            len(splits_berichtigt),
         )
     if entschieden_raus:
         # `info`, nicht `warning`: hier ist nichts schiefgegangen. Jemand hat
